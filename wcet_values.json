@@ -1,0 +1,108 @@
+{
+  "rtic": {
+    "processing_resources": {
+      "worst_isr_switch": "1.60E-06",
+      "system_timer_worst_overhead": "3.844E-06",
+      "worst_context_switch": "5.83333E-07"
+    },
+    "operations": {
+      "ees_al_write":	"4.22E-07",
+      "ees_operation":	"2.73E-05",
+      "overrun_detection":	"3.11E-07",
+      "rp_workload":	"1.75E-02",
+      "rp_due_activation":	"1.89E-07",
+      "rp_check_due":	"1.83E-07",
+      "rp_defmt":	"6.64E-06",
+      "rp_operation":	"2.71E-02",
+      "rp_try_send":	"1.77E-06",
+      "ocp_workload":	"6.44E-03",
+      "ocp_defmt":	"6.51E-06",
+      "ocp_operation":	"9.97E-03",
+      "rp_signal_write":	"1.18E-06",
+      "alr_workload":	"3.22E-03",
+      "alr_al_read":	"3.67E-07",
+      "al_defmt":	"6.49E-06",
+      "alr_operation":	"5.00E-03",
+      "delay_until": "5.56E-08",
+      "channel_try_send": "2.56E-06",
+      "channel_try_send_cs": "1.47E-06",
+      "channel_try_recv": "2.45E-06",
+      "channel_try_recv_cs": "2.01E-06",
+      "signal_take": "1.39E-07",
+      "signal_take_cs": "1.39E-07",
+      "signal_write": "1.08E-06",
+      "signal_write_cs": "5.89E-07",
+      "waker_register": "6.56E-07",
+      "waker_register_cs": "4.56E-07"
+    } 
+  },
+  "rtic_original": {
+    "processing_resources": {
+      "worst_isr_switch": "1.60E-06",
+      "system_timer_worst_overhead": "3.844E-06",
+      "worst_context_switch": "5.83333E-07"
+    },
+    "operations": {
+      "ees_al_write":	"4.22E-07",
+      "ees_operation":	"2.73E-05",
+      "overrun_detection":	"3.11E-07",
+      "rp_workload": "2.70E-02",
+      "rp_due_activation":	"1.89E-07",
+      "rp_check_due":	"1.83E-07",
+      "rp_defmt":	"6.64E-06",
+      "rp_operation":	"2.71E-02",
+      "rp_try_send":	"1.77E-06",
+      "ocp_workload":	"9.94E-03",
+      "ocp_defmt":	"6.51E-06",
+      "ocp_operation":	"9.97E-03",
+      "rp_signal_write":	"1.18E-06",
+      "alr_workload":	"4.97E-03",
+      "alr_al_read":	"3.67E-07",
+      "al_defmt":	"6.49E-06",
+      "alr_operation":	"5.00E-03",
+      "delay_until": "5.56E-08",
+      "channel_try_send": "2.56E-06",
+      "channel_try_send_cs": "1.47E-06",
+      "channel_try_recv": "2.45E-06",
+      "channel_try_recv_cs": "2.01E-06",
+      "signal_take": "1.39E-07",
+      "signal_take_cs": "1.39E-07",
+      "signal_write": "1.08E-06",
+      "signal_write_cs": "5.89E-07",
+      "waker_register": "6.56E-07",
+      "waker_register_cs": "4.56E-07"
+    }
+  },
+  "ada": {
+    "processing_resources": {
+      "worst_isr_switch": "2.39E-07",
+      "system_timer_worst_overhead": "2.67E-07",
+      "worst_context_switch": "4.50E-07"
+    },
+    "operations": {
+      "alr_read": "4.92E-05",
+      "alr_signal": "5.53E-05",
+      "alr_small_whetstone": "3.22E-03",
+      "alr_sys": "1.42E-05",
+      "al_read_internal": "1.99E-06",
+      "al_write_internal": "2.60E-06",
+      "check_due": "2.83E-06",
+      "due_activation": "2.66E-06",
+      "eesp_al_write": "3.91E-05",
+      "ext_signal_int": "1.61E-06",
+      "ext_sys": "1.49E-05",
+      "ext_wait_int": "1.76E-06",
+      "ocp_small_whetstone": "6.44E-03",
+      "ocp_start": "5.23E-05",
+      "ocp_sys": "1.49E-05",
+      "put_line": "8.33E-06",
+      "rb_deposit_internal": "2.33E-06",
+      "rb_extract_internal": "2.69E-06",
+      "reg_sys": "1.56E-05",
+      "rp_small_whetstone": "1.75E-02",
+      "alr_signal_internal": "5.12E-06",
+      "alr_wait": "1.76E-06",
+      "delay_until": "2.18333E-06"
+    }
+  }
+}

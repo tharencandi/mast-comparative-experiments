@@ -1,0 +1,532 @@
+
+-- rtic offset bases simplified operations.
+-- cannot run new wcet experiments from this model alone
+-- must re run WCET analysis.
+
+Model (
+   Model_Name  => RTIC_application_offset_based_simplified,
+   Model_Date  => 2025-03-09);
+
+-- =============================================================================
+-- Processing Resources
+-- =============================================================================
+-- The system uses a single ARM Cortex-M4 processor (STM32F429I-Discovery board)
+-- with specific interrupt priority ranges and system timer configuration.
+-- Task priorities span from 1 to 240, while interrupt priorities go from 241 to 255.
+-- =============================================================================
+
+Processing_Resource (
+	Type 				=> Regular_Processor,
+	Name 				=> cpu,
+	Max_Interrupt_Priority		=> 255,
+	Min_Interrupt_Priority		=> 241,
+	Worst_ISR_Switch 		=> {pr['worst_isr_switch']}, -- from article
+	System_Timer 			=> 
+	    (Type               => Ticker,
+             Worst_Overhead 	=> {pr['system_timer_worst_overhead']}, --from paper (ada)
+             Period           => 0.001000),
+	Speed_Factor 			=> 1.00);
+
+-- =============================================================================
+-- Scheduler Configuration
+-- =============================================================================
+-- Primary scheduler implementing Fixed Priority Scheduling (FPS) with preemptive
+-- scheduling policy. The scheduler manages CPU processing capacity and handles
+-- context switching overhead. Context switch overhead is measured as time to set
+-- the context switch interrupt Pend_SV as pending and execution of Pend_SV_Handler.
+-- =============================================================================
+
+Scheduler (
+	Type 			=> Primary_Scheduler,
+	Name 			=> fps,
+	Host 			=> cpu,
+	Policy 			=> (
+		Type 			=> Fixed_Priority,
+		Worst_Context_Switch 	=> {pr['worst_context_switch']}, -- from article: to do measure myself
+		Max_Priority 		=> 240,
+		Min_Priority 		=> 1));
+
+-- =============================================================================
+-- Scheduling Servers (Tasks)
+-- =============================================================================
+-- Each scheduling server represents a schedulable entity (task/thread) in the system.
+-- Priorities are assigned based on Deadline Monotonic scheduling, which is optimal
+-- for fixed priority algorithms. The periodic process has higher priority than
+-- sporadic processes to ensure guaranteed work is performed in preference to
+-- subsidiary activities.
+-- =============================================================================
+
+-- Regular_Producer: Cyclic task with period 1000ms, deadline 500ms, priority 7
+-- Handles orders for variable amount of workload and farms excess load to
+-- supporting sporadic processes when request level exceeds threshold.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> regular_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 7,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- On_Call_Producer: Sporadic task with min interarrival 3000ms, deadline 800ms, priority 5
+-- Supporting sporadic process that handles excess workload when Regular_Producer
+-- request level exceeds threshold. Activated by Regular_Producer every 3 jobs.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> on_call_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 5,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> activation_log_reader,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 3,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- External_Event_Server: Interrupt sporadic task with min interarrival 5000ms, deadline 100ms, priority 11
+-- Highest priority task that handles interrupt requests from external manual push-button.
+-- Records entries in activation log for each interrupt treatment.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> external_event_server,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 11,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+
+-- =============================================================================
+-- Shared Resources (Protected Objects)
+-- =============================================================================
+-- Shared resources represent protected objects that ensure mutually exclusive access
+-- to shared data. They use the Immediate Priority Ceiling Protocol (IPCP) which
+-- prevents deadlock and reduces blocking to minimum value. Each task can be blocked
+-- at most once for the duration of a critical section, no matter how many jobs
+-- conflict with it.
+-- =============================================================================
+
+
+-- we model global critical section as a shared resources with the systems highest priority
+-- i hope this fucking is allowed by MAST yet to find out.
+Shared_Resource (
+	Type => Immediate_Ceiling_Resource,
+	Name => global_cs, 
+	Ceiling => 255,
+	Preassigned => YES);
+
+-- Activation_Log: Shared log between External_Event_Server (write) and Activation_Log_Reader (read)
+-- RTIC performs immediate ceiling priority for the resource of the max 
+-- of the tasks that access it therefore, we set to the External_Event_Server priority 11
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> activation_log,
+	Ceiling 	=> 11, 
+	Preassigned 	=> YES);
+
+
+-- =============================================================================
+-- Operations
+-- =============================================================================
+-- Operations represent pieces of code to be executed by the processor. Three types
+-- are used in this model:
+-- - Simple: Basic code or message execution
+-- - Enclosing: Operations that include runtime overhead for protected method calls
+-- - Composite: Operations composed of ordered sequences of other operations
+-- =============================================================================
+
+
+-- =============================================================================
+-- REGULAR PRODUCER OPERATIONS
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => overrun_detection,
+	Worst_Case_Execution_Time => {ops['overrun_detection']}
+);
+
+Operation (
+	Type => Simple,
+	Name => due_activation,
+	Worst_Case_Execution_Time => {ops['rp_due_activation']}
+);
+
+Operation (
+	Type => Simple,
+	Name => check_due,
+	Worst_Case_Execution_Time => {ops['rp_check_due']}
+);
+
+
+
+
+
+
+Operation (
+	Type => Simple,
+	Name => rp_small_whetstone,
+	Worst_Case_Execution_Time => {ops['rp_workload']}
+);
+
+Operation (
+	Type => Simple,
+	Name => rp_defmt,
+	Worst_Case_Execution_Time => {ops['rp_defmt']}
+);
+
+Operation (
+	Type => Simple,
+	Name => ocp_defmt,
+	Worst_Case_Execution_Time => {ops['ocp_defmt']}
+);
+
+Operation (
+	Type => Simple,
+	Name => alr_defmt,
+	Worst_Case_Execution_Time => {ops['al_defmt']}
+);
+
+
+Operation (
+	Type => Simple,
+	Name => channel_try_send_cs,
+	Worst_Case_Execution_Time => {ops['channel_try_send_cs']},
+	Shared_Resources_List => (global_cs)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => channel_try_send,
+	Worst_Case_Execution_Time => {ops['channel_try_send']},
+	Composite_Operation_List => (channel_try_send_cs)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => rp_try_send,
+	Worst_Case_Execution_Time => {ops['rp_try_send']},
+	Composite_Operation_List => (
+		channel_try_send
+	)
+);
+
+Operation (
+	Type => Simple,
+	Name => signal_write_cs,
+	Worst_Case_Execution_Time => {ops['signal_write_cs']},
+	Shared_Resources_List => (global_cs)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => signal_write,
+	Worst_Case_Execution_Time => {ops['signal_write']},
+	Composite_Operation_List => (
+		signal_write_cs
+	)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => rp_signal_write,
+	Worst_Case_Execution_Time => {ops['rp_signal_write']},
+	Composite_Operation_List => (
+		signal_write
+	)
+);
+
+
+Operation (
+	Type => Composite,
+	Name => rp_operation,
+	Composite_Operation_List => (
+		rp_small_whetstone,
+		due_activation,
+		rp_try_send,
+		check_due,
+		rp_signal_write,
+		rp_defmt
+	)
+);
+
+Operation (
+	Type => Simple,
+	Name => delay_until,
+	Worst_Case_Execution_Time => {ops['delay_until']}
+);
+
+Operation (
+	Type => Composite,
+	Name => regular_producer,
+	Composite_Operation_List => (
+		overrun_detection,
+		rp_operation,
+		delay_until
+	)
+);
+
+-- =============================================================================
+-- ON CALL PRODUCER OPERATIONS
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => ocp_small_whetstone,
+	Worst_Case_Execution_Time => {ops['ocp_workload']}
+);
+
+
+Operation (
+	Type => Composite,
+	Name => ocp_operation,
+	Composite_Operation_List => (
+		ocp_small_whetstone,
+		ocp_defmt
+	)
+);
+
+-- Waker register operations (shared between request_buffer_recv and signal_wait)
+Operation (
+	Type => Simple,
+	Name => waker_register_cs,
+	Worst_Case_Execution_Time => {ops['waker_register_cs']},
+	Shared_Resources_List => (global_cs)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => waker_register,
+	Worst_Case_Execution_Time => {ops['waker_register']},
+	Composite_Operation_List => (
+		waker_register_cs
+	)
+);
+
+-- Request buffer receive operations
+Operation (
+	Type => Simple,
+	Name => channel_try_recv_cs,
+	Worst_Case_Execution_Time => {ops['channel_try_recv_cs']},
+	Shared_Resources_List => (global_cs)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => channel_try_recv,
+	Worst_Case_Execution_Time => {ops['channel_try_recv']},
+	Composite_Operation_List => (
+		channel_try_recv_cs
+	)
+);
+
+Operation (
+	Type => Composite,
+	Name => channel_recv,
+	Composite_Operation_List => (
+		waker_register,
+		channel_try_recv
+	)
+);
+
+Operation (
+	Type => Composite,
+	Name => on_call_producer,
+	Composite_Operation_List => (
+		channel_recv,
+		overrun_detection,
+		ocp_operation
+	)
+);
+
+-- =============================================================================
+-- ACTIVATION LOG READER OPERATIONS
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => alr_workload,
+	Worst_Case_Execution_Time => {ops['alr_workload']}
+);
+
+Operation (
+	Type => Simple,
+	Name => alr_al_read,
+	Worst_Case_Execution_Time => {ops['alr_al_read']},
+	Shared_Resources_List => (activation_log)
+);
+
+Operation (
+	Type => Composite,
+	Name => alr_operation,
+	Composite_Operation_List => (
+		alr_workload,
+		alr_al_read,
+		alr_defmt
+	)
+);
+
+-- Signal wait operations
+Operation (
+	Type => Simple,
+	Name => signal_take_cs,
+	Worst_Case_Execution_Time => {ops['signal_take_cs']},
+	Shared_Resources_List => (global_cs)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => signal_take,
+	Worst_Case_Execution_Time => {ops['signal_take']},
+	Composite_Operation_List => (
+		signal_take_cs
+	)
+);
+
+Operation (
+	Type => Composite,
+	Name => signal_wait,
+	Composite_Operation_List => (
+		waker_register,
+		signal_take
+	)
+);
+
+Operation (
+	Type => Composite,
+	Name => activation_log_reader,
+	Composite_Operation_List => (
+		signal_wait,
+		alr_operation
+	)
+);
+
+-- =============================================================================
+-- EXTERNAL EVENT SERVER OPERATIONS
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => al_write,
+	Worst_Case_Execution_Time => {ops['ees_al_write']},
+	Shared_Resources_List => (activation_log)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => ees_operation,
+	Worst_Case_Execution_Time => {ops['ees_operation']},
+	Composite_Operation_List => (
+		al_write
+	)
+);
+
+
+Operation (
+	Type => Composite,
+	Name => external_event_server,
+	Composite_Operation_List => (
+		signal_wait,
+		overrun_detection,
+		ees_operation
+	)
+);
+
+-- =============================================================================
+-- TRANSACTIONS
+-- =============================================================================
+
+Transaction (
+	Type => Regular,
+	Name => rp_transaction,
+	External_Events => (
+		(Type 		=> Periodic, 
+		 Name 		=> rp_event, 
+		 Period 	=> 1.000, 
+		 Max_Jitter => 0.000, 
+		 Phase 		=> 0.000)),
+	Internal_Events => (
+		(Type => Regular, 
+		 Name => rp_end, 
+		 Timing_Requirements => (
+			Type => Hard_Global_Deadline, 
+			Deadline => 0.500, 
+			Referenced_Event => rp_event))),
+	Event_Handlers => (
+		(Type 		=> System_Timed_Activity, 
+		 Input_Event 		=> rp_event, 
+		 Output_Event		 => rp_end, 
+		 Activity_Operation 		=> regular_producer, 
+		 Activity_Server 		=> regular_producer)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> ocp_transaction,
+	External_Events => (
+		(Type 		=> Sporadic, 
+		 Name 		=> ocp_event, 
+		 Min_Interarrival => 3.000)),
+	Internal_Events => (
+		(Type 		=> Regular, 
+		 Name 		=> ocp_end, 
+		 Timing_Requirements => (
+			 Type 		=> Hard_Global_Deadline, 
+			 Deadline 		=> 0.800, 
+			 Referenced_Event => ocp_event))),
+	Event_Handlers => (
+		(Type => Activity, 
+		 Input_Event => ocp_event, 
+		 Output_Event => ocp_end, 
+		 Activity_Operation => on_call_producer, 
+		 Activity_Server => on_call_producer)));
+
+Transaction (
+	Type => Regular,
+	Name => alr_transaction,
+	External_Events => (
+		(Type => Sporadic, 
+		 Name => alr_event, 
+		 Min_Interarrival => 3.000)),
+	Internal_Events => (
+		(Type => Regular, 
+		 Name => alr_end, 
+		 Timing_Requirements => (
+			Type => Hard_Global_Deadline, 
+			Deadline => 1.000, 
+			Referenced_Event => alr_event))),
+	Event_Handlers => (
+		(Type => Activity, 
+		 Input_Event => alr_event, 
+		 Output_Event => alr_end, 
+		 Activity_Operation => activation_log_reader, 
+		 Activity_Server => activation_log_reader)));
+
+Transaction (
+	Type => Regular,
+	Name => ees_transaction,
+	External_Events => (
+		(Type => Sporadic, 
+		 Name => ees_event, 
+		 Min_Interarrival => 5.000)),
+	Internal_Events => (
+		(Type => Regular, 
+		Name => ees_end, 
+		Timing_Requirements => (
+			Type => Hard_Global_Deadline, 
+			Deadline => 0.100, 
+			Referenced_Event => ees_event))),
+	Event_Handlers => (
+		(Type => System_Timed_Activity, 
+		Input_Event => ees_event, 
+		Output_Event => ees_end, 
+		Activity_Operation => external_event_server, 
+		Activity_Server => external_event_server)));
+
+

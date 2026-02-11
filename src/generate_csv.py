@@ -1,0 +1,836 @@
+#!/usr/bin/env python3
+"""
+Generate Excel file with MAST analysis results. 
+Should be run after execute_mast_analysis.sh or experiment.py
+
+Generates a single Excel file with transaction timing analysis.
+Can process both standard analysis files and experiment results.
+
+For experiments, organizes data by model type (ada_independent, rtic_independent, etc.)
+with k-factors as rows.
+
+For standard analysis, creates one sheet per model.
+"""
+
+import re
+import argparse
+from pathlib import Path
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+MAST_OUTPUT = PROJECT_DIR / "out"
+MODELS_DIR = PROJECT_DIR / "models"
+
+# Deadlines for each transaction (in seconds) - FROM THE PAPER
+# Independent model (Figures 14): Individual transactions, tight deadlines
+# Offset model (Figures 15-16): Chained transactions with precedence constraints, relaxed deadlines
+DEADLINES = {
+    'rp_transaction': 0.5,              # Fig 14: Independent RP
+    'rp_transaction_standalone': 0.5,   # Fig 14: Independent RP (same)
+    'ocp_transaction': 0.8,             # Independent OCP (separate transaction)
+    'alr_transaction': 1.0,             # Independent ALR (separate transaction)
+    'interrupt_transaction': 0.01,      # External interrupt
+    'regular_on_call_chain': 2.3,       # Fig 15: End-to-end chain deadline (RP + OCP)
+    'regular_alr_chain': 3.5,           # Fig 16: End-to-end chain deadline (RP + ALR)
+}
+
+WCET_OP_NAMES = {
+    'rtic': {
+        'rp': 'regular_producer_small_whetstone',
+        'ocp': 'on_call_producer_small_whetstone',
+        'alr': 'activation_log_reader_small_whetstone',
+    },
+    'ada': {
+        'rp': 'rp_small_whetstone',
+        'ocp': 'ocp_small_whetstone',
+        'alr': 'alr_small_whetstone',
+    }
+}
+
+
+def parse_wcet_from_model(model_path, op_name):
+    """Extract WCET value for a specific operation from a MAST model file."""
+    try:
+        content = model_path.read_text()
+    except FileNotFoundError:
+        return None
+
+    # More precise pattern: match Operation block with specific operation name
+    # and extract WCET without crossing operation boundaries
+    pattern = (
+        r"Operation\s*\(\s*Type[^)]*Name\s*=>\s*" + re.escape(op_name) +
+        r"\s*,\s*Worst_Case_Execution_Time\s*=>\s*([\d.E+\-]+)"
+    )
+    match = re.search(pattern, content, re.DOTALL)
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def parse_mast_output(filepath):
+    """Parse MAST analysis output file and extract metrics.
+    
+    Extracts schedulability analysis results from MAST offset_based analysis.
+    Includes slack analysis when -slack flag is used.
+    
+    MAST Output Format:
+    - Real_Time_Situation header with model metadata and overall slack
+    - Transaction blocks with Name and Results
+    - Each Result has: Event_Name, Worst_Blocking_Time, 
+      Worst_Global_Response_Times, Best_Global_Response_Times, Jitters, and Slack
+    """
+    
+    with open(filepath, 'r') as f:
+        content = f.read()
+    
+    results = {
+        'transactions': [],
+        'system_slack': None,           # Real_Time_Situation slack (deadline-based)
+        'cpu_slack': None,              # Processing_Resource slack (utilization-based)
+        'cpu_utilization': None         # Actual CPU utilization percentage
+    }
+    
+    # =========================================================================
+    # SYSTEM-LEVEL SLACK (Real_Time_Situation block)
+    # =========================================================================
+    # Extract overall system slack from Real_Time_Situation block
+    # This is the deadline-based slack - margin before any transaction misses deadline
+    rts_pattern = r'Real_Time_Situation\s*\((.*?)\);'
+    rts_match = re.search(rts_pattern, content, re.DOTALL)
+    if rts_match:
+        rts_block = rts_match.group(1)
+        # Look for slack value in Results
+        slack_match = re.search(r'Results\s*=>\s*\(\((.*?)\)\)', rts_block, re.DOTALL)
+        if slack_match:
+            slack_section = slack_match.group(1)
+            slack_val_match = re.search(r'Value\s*=>\s*(>=)?([\d.E+\-]+)', slack_section)
+            if slack_val_match:
+                has_gte = slack_val_match.group(1)
+                slack_value = float(slack_val_match.group(2))
+                # If has >= prefix, it means value is at least this much, use as-is
+                results['system_slack'] = slack_value
+    
+    # =========================================================================
+    # CPU UTILIZATION METRICS (Processing_Resource block)
+    # =========================================================================
+    # Extract CPU slack and utilization from Processing_Resource block
+    # CPU Slack: margin before CPU reaches 100% utilization (utilization-based)
+    # CPU Utilization: actual percentage of CPU being used
+    proc_pattern = r'Processing_Resource\s*\(\s*Name\s*=>\s*cpu,(.*?)\);'
+    proc_match = re.search(proc_pattern, content, re.DOTALL)
+    if proc_match:
+        proc_block = proc_match.group(1)
+        # Look for Results block in processing resource
+        results_match = re.search(r'Results\s*=>\s*\(\((.*?)\)\)', proc_block, re.DOTALL)
+        if results_match:
+            results_section = results_match.group(1)
+            # Extract CPU Slack value
+            slack_val_match = re.search(r'Type\s*=>\s*Slack,\s*Value\s*=>\s*(>=)?([\d.E+\-]+)', results_section)
+            if slack_val_match:
+                slack_value = float(slack_val_match.group(2))
+                results['cpu_slack'] = slack_value
+            # Extract CPU Utilization value
+            util_match = re.search(r'Type\s*=>\s*Utilization,\s*Total\s*=>\s*([\d.E+\-]+)', results_section)
+            if util_match:
+                util_value = float(util_match.group(1))
+                results['cpu_utilization'] = util_value
+    
+    # =========================================================================
+    # TRANSACTION END-TO-END ANALYSIS
+    # =========================================================================
+    # Parse Transaction blocks:
+    #   Transaction (
+    #      Name => transaction_name,
+    #      Results => ((Type => Slack, Value => X%), (Type => Timing_Result, Event_Name => event, ...)))
+    #
+    # Key metrics extracted:
+    #
+    # 1. Slack (from -slack flag):
+    #    - Per-transaction slack percentage
+    #    - Indicates schedulability margin
+    #
+    # 2. Response Time (R_min, R_max):
+    #    - R_min: Best_Global_Response_Times -> Time_Value
+    #    - R_max: Worst_Global_Response_Times -> Time_Value
+    #    - Measured from Referenced_Event (transaction activation)
+    #
+    # 3. Blocking Time:
+    #    - Worst_Blocking_Time from Results
+    #    - Under IPCP: max critical section time of lower priority tasks
+    #
+    # 4. Jitter:
+    #    - Jitters -> Time_Value from Results
+    #    - Variation in response time (R_max - R_min)
+    # =========================================================================
+    
+    # Find all Transaction blocks
+    trans_pattern = r'Transaction\s*\(\s*Name\s*=>\s*(\w+),\s*Results\s*=>\s*\(\((.*?)\)\)\);'
+    
+    for match in re.finditer(trans_pattern, content, re.DOTALL):
+        trans_name = match.group(1)
+        results_block = match.group(2)
+        
+        # Extract transaction-level slack (from -slack flag)
+        trans_slack = None
+        slack_match = re.search(r'Type\s*=>\s*Slack,\s*Value\s*=>\s*(>=)?([\d.E+\-]+)', results_block)
+        if slack_match:
+            has_gte = slack_match.group(1)  # Will be '>=' or None
+            slack_value = float(slack_match.group(2))
+            # Store the numeric slack value (>= cases just mean "at least this value")
+            trans_slack = slack_value
+        
+        # Split multiple results by Type => Timing_Result
+        result_sections = re.split(r'\),\s*\(Type\s*=>\s*Timing_Result', results_block)
+        
+        for i, section in enumerate(result_sections):
+            # Re-add the split delimiter for all but first
+            if i > 0:
+                section = 'Type => Timing_Result' + section
+            
+            # Extract Event_Name
+            event_match = re.search(r'Event_Name\s*=>\s*(\w+)', section)
+            event_name = event_match.group(1) if event_match else None
+            
+            # Extract Worst_Blocking_Time
+            blocking_match = re.search(r'Worst_Blocking_Time\s*=>\s*([\d.E+-]+)', section)
+            blocking = float(blocking_match.group(1)) if blocking_match else None
+            
+            # Extract Best_Global_Response_Times -> Time_Value
+            best_match = re.search(r'Best_Global_Response_Times\s*=>\s*\(\(.*?Time_Value\s*=>\s*([\d.E+-]+)', section, re.DOTALL)
+            r_min = float(best_match.group(1)) if best_match else None
+            
+            # Extract Worst_Global_Response_Times -> Time_Value
+            worst_match = re.search(r'Worst_Global_Response_Times\s*=>\s*\(\(.*?Time_Value\s*=>\s*([\d.E+-]+)', section, re.DOTALL)
+            r_max = float(worst_match.group(1)) if worst_match else None
+            
+            # Extract Jitters -> Time_Value
+            jitter_match = re.search(r'Jitters\s*=>\s*\(\(.*?Time_Value\s*=>\s*([\d.E+-]+)', section, re.DOTALL)
+            jitter = float(jitter_match.group(1)) if jitter_match else None
+            
+            # Extract Referenced_Event for context
+            ref_event_match = re.search(r'Referenced_Event\s*=>\s*(\w+)', section)
+            ref_event = ref_event_match.group(1) if ref_event_match else None
+            
+            # Skip entries without actual timing data (these are just Slack-only results)
+            if event_name is None or r_max is None:
+                continue
+            
+            # Calculate slack: (Deadline - R_max) / Deadline (if not from -slack flag)
+            # Slack > 0 means schedulable, < 0 means deadline miss
+            slack = trans_slack
+            if slack is None and r_max is not None and trans_name in DEADLINES:
+                deadline = DEADLINES[trans_name]
+                slack = (deadline - r_max) / deadline
+            
+            results['transactions'].append({
+                'transaction': trans_name,
+                'event': event_name,
+                'referenced_event': ref_event,
+                'r_min': r_min,
+                'r_max': r_max,
+                'blocking': blocking,
+                'jitter': jitter,
+                'slack': slack
+            })
+    
+    return results
+
+
+def process_experiment_results(analysis_files, config_data=None):
+    """Process experiment results and group by model type."""
+    results_by_model = {}
+    
+    # Build config lookup if available
+    config_lookup = {}
+    if config_data and 'configurations' in config_data:
+        for cfg in config_data['configurations']:
+            model = cfg.get('model')
+            round_id = cfg.get('id')
+            if model and round_id:
+                key = (model, round_id)
+                config_lookup[key] = cfg
+
+    def parse_k_factor(filename, order_index):
+        base = filename.replace('_analysis', '')
+
+        if base.startswith('k'):
+            try:
+                return float(base.split('k')[1]), float(base.split('k')[1])
+            except (ValueError, IndexError):
+                return base, order_index
+
+        if base.startswith('r'):
+            round_part = base.split('_')[0]  # e.g., r1
+            try:
+                return round_part, int(round_part[1:])
+            except (ValueError, IndexError):
+                return round_part, order_index
+        
+        # Handle Experiment III period-based naming: p0_0100 -> period 0.01
+        if base.startswith('p'):
+            try:
+                # p0_0100 -> extract 0_0100, replace _ with ., convert to float
+                period_str = base[1:].replace('_', '.')
+                period_val = float(period_str)
+                return f"p{period_val:.4f}", period_val
+            except (ValueError, IndexError):
+                return base, order_index
+
+        return base, order_index
+
+    for order_index, filepath in enumerate(analysis_files):
+        # Extract model type from parent directory or filename
+        # New structure: out/<model_type>/k5_analysis.txt
+        # Old structure: out/<model_type>_k5_analysis.txt
+        model_type = filepath.parent.name if filepath.parent.name != 'out' else filepath.stem.split('_k')[0].replace('_analysis', '')
+        
+        filename = filepath.stem  # e.g., 'k5_analysis' or 'ada_independent_k5_analysis'
+        
+        # Extract k-factor or experiment identifier
+        # Pattern: k<factor>_analysis or <model_type>_k<factor>_analysis
+        # Or: r<round>_analysis for Experiment II
+        # Or: p<period>_analysis for Experiment III (e.g., p0_0100 = period 0.01)
+        if filename.startswith('k'):
+            parts = filename.replace('_analysis', '').split('k')
+            k_factor = float(parts[1]) if len(parts) > 1 else 1.0
+            k_sort = k_factor
+        elif filename.startswith('r'):
+            k_factor, k_sort = parse_k_factor(filename, order_index)
+        elif filename.startswith('p'):
+            # Experiment III: period-based naming
+            k_factor, k_sort = parse_k_factor(filename, order_index)
+        else:
+            parts = filename.replace('_analysis', '').split('_k')
+            try:
+                k_factor = float(parts[1]) if len(parts) > 1 else 1.0
+                k_sort = k_factor
+            except ValueError:
+                k_factor, k_sort = parse_k_factor(filename, order_index)
+        
+        # Parse the analysis
+        results = parse_mast_output(filepath)
+        
+        if model_type not in results_by_model:
+            results_by_model[model_type] = []
+        
+        # Get k-factor details from config if available
+        cfg = config_lookup.get((model_type, str(k_factor)))
+        rp_k = cfg.get('rp_k') if cfg else None
+        ocp_k = cfg.get('ocp_k') if cfg else None
+        alr_k = cfg.get('alr_k') if cfg else None
+        
+        results_by_model[model_type].append({
+            'k': k_factor,
+            'k_sort': k_sort,
+            'rp_k': rp_k,
+            'ocp_k': ocp_k,
+            'alr_k': alr_k,
+            'system_slack': results['system_slack'],       # Deadline-based slack
+            'cpu_slack': results['cpu_slack'],             # Utilization-based slack
+            'cpu_utilization': results['cpu_utilization'], # Actual CPU utilization %
+            'transactions': results['transactions']
+        })
+    
+    # Sort by k-factor within each model
+    for model_type in results_by_model:
+        results_by_model[model_type].sort(key=lambda x: x.get('k_sort', x['k']))
+    
+    return results_by_model
+
+
+def create_standard_workbook(analysis_files):
+    """Create workbook for standard analysis (one sheet per file)."""
+    wb = Workbook()
+    wb.remove(wb.active)
+    
+    for filepath in analysis_files:
+        model_name = filepath.stem.replace('_analysis', '')
+        results = parse_mast_output(filepath)
+        
+        ws = wb.create_sheet(title=model_name[:31])  # Excel sheet name limit
+        
+        # Write header
+        header = ['Transaction', 'Event', 'Referenced_Event', 'R_min', 'R_max', 'Worst_Blocking_Time', 'Jitter', 'Slack']
+        ws.append(header)
+        
+        # Style header
+        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF")
+        for cell in ws[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center')
+        
+        # Write data
+        for trans in results['transactions']:
+            ws.append([
+                trans['transaction'],
+                trans['event'],
+                trans['referenced_event'],
+                trans['r_min'],
+                trans['r_max'],
+                trans['blocking'],
+                trans['jitter'],
+                trans['slack']
+            ])
+        
+        # Auto-adjust column widths
+        for column in ws.columns:
+            max_length = 0
+            column_letter = column[0].column_letter
+            for cell in column:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+            adjusted_width = min(max_length + 2, 50)
+            ws.column_dimensions[column_letter].width = adjusted_width
+        
+        print(f"✓ Added sheet: {model_name}")
+    
+    return wb
+
+
+def create_experiment_workbook(results_by_model, config_data=None):
+    """Create workbook for experiment results (k-factors as rows)."""
+    wb = Workbook()
+    wb.remove(wb.active)
+    
+    # Check if any result has per-workload k-factors
+    has_workload_factors = False
+    for results_list in results_by_model.values():
+        if results_list and any(r.get('rp_k') is not None for r in results_list):
+            has_workload_factors = True
+            break
+    
+    for model_type, results_list in results_by_model.items():
+        ws = wb.create_sheet(title=model_type[:31])
+        
+        # Collect all unique transactions
+        all_transactions = set()
+        for result in results_list:
+            for trans in result['transactions']:
+                all_transactions.add((trans['transaction'], trans['event']))
+        
+        all_transactions = sorted(all_transactions)
+        
+        # Detect if this is period-based experiment (Experiment III)
+        is_period_based = False
+        if results_list and isinstance(results_list[0]['k'], str) and results_list[0]['k'].startswith('p'):
+            is_period_based = True
+        
+        # Build header with per-workload k-factors if available
+        if has_workload_factors:
+            header = [
+                'round',
+                'rp_k',
+                'ocp_k',
+                'alr_k',
+                'system_slack_%',
+                'cpu_slack_%',
+                'cpu_utilization_%'
+            ]
+        elif is_period_based:
+            header = [
+                'period_s',
+                'system_slack_%',
+                'cpu_slack_%',
+                'cpu_utilization_%'
+            ]
+        else:
+            header = [
+                'k_factor',
+                'system_slack_%',
+                'cpu_slack_%',
+                'cpu_utilization_%'
+            ]
+        for trans_name, event_name in all_transactions:
+            header.append(f"{trans_name}_{event_name}_slack_%")
+            header.append(f"{trans_name}_{event_name}_r_max_s")
+        
+        ws.append(header)
+        
+        # Style header
+        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF")
+        for cell in ws[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center', wrap_text=True)
+        
+        # Write data rows (one per k-factor or round)
+        for result in results_list:
+            k = result['k']
+            
+            # For period-based experiments, extract numeric value for sorting/graphing
+            if is_period_based and isinstance(k, str) and k.startswith('p'):
+                k_display = float(k[1:])  # Remove 'p' prefix and convert to float
+            else:
+                k_display = k
+            
+            if has_workload_factors:
+                row = [
+                    k_display,
+                    result.get('rp_k'),
+                    result.get('ocp_k'),
+                    result.get('alr_k'),
+                    result['system_slack'],
+                    result['cpu_slack'],
+                    result['cpu_utilization']
+                ]
+            else:
+                row = [
+                    k_display,
+                    result['system_slack'],
+                    result['cpu_slack'],
+                    result['cpu_utilization']
+                ]
+            
+            # Build transaction lookup
+            trans_lookup = {}
+            for trans in result['transactions']:
+                key = (trans['transaction'], trans['event'])
+                trans_lookup[key] = trans
+            
+            # Add slack and r_max for each transaction
+            for trans_key in all_transactions:
+                if trans_key in trans_lookup:
+                    trans = trans_lookup[trans_key]
+                    row.append(trans['slack'])
+                    row.append(trans['r_max'])
+                else:
+                    row.append(None)
+                    row.append(None)
+            
+            ws.append(row)
+        
+        # Highlight critical slack values (low margin - below 10%)
+        # and deadline misses (negative slack or very high values mean failures)
+        warning_fill = PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid")  # Yellow
+        miss_fill = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")      # Red
+        
+        for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
+            for i, cell in enumerate(row[1:], start=1):  # Skip k_factor column
+                if cell.value is not None and isinstance(cell.value, (int, float)):
+                    # Check if this is a slack column
+                    # Columns: system_slack (1), cpu_slack (2), cpu_utilization (3), then transaction pairs
+                    if i == 1 or i == 2:  # system_slack and cpu_slack columns
+                        slack_val = cell.value
+                        if slack_val < 0:  # Deadline miss
+                            cell.fill = miss_fill
+                        elif slack_val < 10:  # Low margin (< 10%)
+                            cell.fill = warning_fill
+                    elif i > 3 and (i - 4) % 2 == 0:  # Slack columns in transaction pairs
+                        slack_val = cell.value
+                        if slack_val < 0:  # Deadline miss
+                            cell.fill = miss_fill
+                        elif slack_val < 10:  # Low margin (< 10%)
+                            cell.fill = warning_fill
+        
+        # Auto-adjust column widths
+        for column in ws.columns:
+            max_length = 0
+            column_letter = column[0].column_letter
+            for cell in column:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+            adjusted_width = min(max_length + 2, 50)
+            ws.column_dimensions[column_letter].width = adjusted_width
+        
+        # Format percentage columns as numbers with 2 decimal places
+        for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
+            for i, cell in enumerate(row[1:], start=1):
+                # Format: system_slack (1), cpu_slack (2), cpu_utilization (3), then slack/r_max pairs
+                if i <= 3:  # First three columns are percentages
+                    if cell.value is not None and isinstance(cell.value, (int, float)):
+                        cell.number_format = '0.00'
+                elif i > 3 and (i - 4) % 2 == 0:  # Slack percentage columns in transaction pairs
+                    if cell.value is not None and isinstance(cell.value, (int, float)):
+                        cell.number_format = '0.00'
+        
+        print(f"✓ Added sheet: {model_type} ({len(results_list)} k-factors)")
+    
+    return wb
+
+
+def find_final_round_id(results_by_model):
+    round_ids = set()
+    for results_list in results_by_model.values():
+        for result in results_list:
+            k_val = result.get('k')
+            if isinstance(k_val, str) and re.match(r'^r\d+$', k_val):
+                round_ids.add(k_val)
+
+    if not round_ids:
+        return None
+
+    return max(round_ids, key=lambda r: int(r[1:]))
+
+
+def get_final_round_result(results_by_model, model_type, final_round_id):
+    results_list = results_by_model.get(model_type, [])
+    for result in results_list:
+        if result.get('k') == final_round_id:
+            return result
+    return None
+
+
+def build_transaction_order(transactions):
+    preferred = [
+        'rp_transaction',
+        'ocp_transaction',
+        'alr_transaction',
+        'interrupt_transaction',
+        'ees_transaction',
+        'regular_on_call_chain',
+        'regular_alr_chain',
+    ]
+    remaining = [t for t in sorted(transactions) if t not in preferred]
+    ordered = [t for t in preferred if t in transactions]
+    return ordered + remaining
+
+
+def add_experiment_ii_summary_sheet(wb, results_by_model):
+    final_round_id = find_final_round_id(results_by_model)
+    if not final_round_id:
+        return
+
+    ws = wb.create_sheet(title='experiment_ii_summary', index=0)
+
+    header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    section_font = Font(bold=True, size=12)
+
+    def write_side_by_side_tables(start_row, rtic_model, ada_model):
+        """Write RTIC and Ada tables side by side starting at start_row."""
+        
+        rtic_result = get_final_round_result(results_by_model, rtic_model, final_round_id)
+        ada_result = get_final_round_result(results_by_model, ada_model, final_round_id)
+
+        def trans_lookup(result):
+            lookup = {}
+            if result:
+                for trans in result['transactions']:
+                    lookup[trans['transaction']] = trans
+            return lookup
+
+        rtic_lookup = trans_lookup(rtic_result)
+        ada_lookup = trans_lookup(ada_result)
+
+        all_trans = set(rtic_lookup.keys()) | set(ada_lookup.keys())
+        trans_order = build_transaction_order(all_trans)
+
+        # Left column (Ada) starts at column 1
+        # Right column (RTIC) starts at column 5
+        left_col = 1
+        right_col = 5
+
+        current_row = start_row
+
+        # Title row with round ID
+        ws.cell(row=current_row, column=left_col, value=f"Ada Ravenscar ({final_round_id})")
+        ws.cell(row=current_row, column=left_col).font = section_font
+        ws.cell(row=current_row, column=right_col, value=f"RTIC ({final_round_id})")
+        ws.cell(row=current_row, column=right_col).font = section_font
+        current_row += 1
+
+        # Scale factors row (if available)
+        if ada_result and ada_result.get('rp_k') is not None:
+            ws.cell(row=current_row, column=left_col, value="Scale factors:")
+            ws.cell(row=current_row, column=left_col).font = Font(bold=True)
+            ws.cell(row=current_row, column=left_col + 1, value=f"RP: {ada_result.get('rp_k')}, OCP: {ada_result.get('ocp_k')}, ALR: {ada_result.get('alr_k')}")
+            current_row += 1
+        
+        if rtic_result and rtic_result.get('rp_k') is not None:
+            ws.cell(row=current_row - 1, column=right_col, value="Scale factors:")
+            ws.cell(row=current_row - 1, column=right_col).font = Font(bold=True)
+            ws.cell(row=current_row - 1, column=right_col + 1, value=f"RP: {rtic_result.get('rp_k')}, OCP: {rtic_result.get('ocp_k')}, ALR: {rtic_result.get('alr_k')}")
+        
+        if ada_result and ada_result.get('rp_k') is not None:
+            current_row += 1  # Extra spacing after scale factors
+
+        # Transaction section header
+        ws.cell(row=current_row, column=left_col, value="Transaction")
+        ws.cell(row=current_row, column=left_col + 1, value="R_max")
+        ws.cell(row=current_row, column=left_col + 2, value="Slack")
+        ws.cell(row=current_row, column=left_col + 3, value="Worst blocking time")
+
+        ws.cell(row=current_row, column=right_col, value="Transaction")
+        ws.cell(row=current_row, column=right_col + 1, value="R_max")
+        ws.cell(row=current_row, column=right_col + 2, value="Slack")
+        ws.cell(row=current_row, column=right_col + 3, value="Worst blocking time")
+
+        for col in [left_col, left_col + 1, left_col + 2, left_col + 3, right_col, right_col + 1, right_col + 2, right_col + 3]:
+            cell = ws.cell(row=current_row, column=col)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center', wrap_text=True)
+        current_row += 1
+
+        # Transaction rows
+        for trans_name in trans_order:
+            ada_trans = ada_lookup.get(trans_name)
+            rtic_trans = rtic_lookup.get(trans_name)
+
+            ws.cell(row=current_row, column=left_col, value=trans_name)
+            ws.cell(row=current_row, column=left_col + 1, value=ada_trans.get('r_max') if ada_trans else None)
+            ws.cell(row=current_row, column=left_col + 2, value=ada_trans.get('slack') if ada_trans else None)
+            ws.cell(row=current_row, column=left_col + 3, value=ada_trans.get('blocking') if ada_trans else None)
+
+            ws.cell(row=current_row, column=right_col, value=trans_name)
+            ws.cell(row=current_row, column=right_col + 1, value=rtic_trans.get('r_max') if rtic_trans else None)
+            ws.cell(row=current_row, column=right_col + 2, value=rtic_trans.get('slack') if rtic_trans else None)
+            ws.cell(row=current_row, column=right_col + 3, value=rtic_trans.get('blocking') if rtic_trans else None)
+            current_row += 1
+
+        current_row += 1  # Blank line
+
+        # System metrics
+        ws.cell(row=current_row, column=left_col, value="System slack")
+        ws.cell(row=current_row, column=left_col + 1, value=ada_result.get('system_slack') if ada_result else None)
+        ws.cell(row=current_row, column=right_col, value="System slack")
+        ws.cell(row=current_row, column=right_col + 1, value=rtic_result.get('system_slack') if rtic_result else None)
+        current_row += 1
+
+        ws.cell(row=current_row, column=left_col, value="Total utilisation")
+        ws.cell(row=current_row, column=left_col + 1, value=ada_result.get('cpu_utilization') if ada_result else None)
+        ws.cell(row=current_row, column=right_col, value="Total utilisation")
+        ws.cell(row=current_row, column=right_col + 1, value=rtic_result.get('cpu_utilization') if rtic_result else None)
+        current_row += 1
+
+        return current_row + 2
+
+    # Independent models
+    next_row = write_side_by_side_tables(1, 'rtic_independent', 'ada_independent')
+    
+    # Offset models
+    write_side_by_side_tables(next_row, 'rtic_offset', 'ada_offset')
+
+    # Auto-adjust column widths
+    for col in range(1, 10):
+        max_length = 0
+        for cell_row in ws.iter_rows(min_col=col, max_col=col):
+            for cell in cell_row:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+        ws.column_dimensions[chr(64 + col)].width = min(max_length + 2, 25)
+
+
+def main():
+    """Main entry point."""
+    parser = argparse.ArgumentParser(
+        description='Convert MAST analysis results to Excel format'
+    )
+    parser.add_argument(
+        '--output', '-o',
+        type=str,
+        default=None,
+        help='Output Excel filename (default: mast_analysis_results.xlsx)'
+    )
+    parser.add_argument(
+        '--experiment',
+        action='store_true',
+        help='Process experiment results (k-factor analysis)'
+    )
+    parser.add_argument(
+        '--experiment-type',
+        type=str,
+        choices=['i', 'ii', 'iii', '1', '2', '3'],
+        default=None,
+        help='Specify experiment type: i/1 (Experiment I: k-factors), ii/2 (Experiment II: per-workload), iii/3 (Experiment III: periods)'
+    )
+    parser.add_argument(
+        '--config',
+        type=str,
+        default=None,
+        help='Path to experiment config JSON file (for Experiment II)'
+    )
+    
+    args = parser.parse_args()
+    
+    print("="*80)
+    print("MAST Analysis Results to Excel Converter")
+    print("="*80)
+    
+    output_dir = Path(MAST_OUTPUT)
+    if not output_dir.exists():
+        print(f"✗ Output directory '{MAST_OUTPUT}' not found!")
+        print("  Run execute_mast_analysis.sh first.")
+        return 1
+    
+    # Find all analysis files (in subdirectories or root)
+    analysis_files = sorted(output_dir.glob('**/*_analysis.txt'))
+    
+    if not analysis_files:
+        print(f"\n✗ No analysis files found in {MAST_OUTPUT}!")
+        return 1
+    
+    # Filter by experiment type if specified
+    if args.experiment and args.experiment_type:
+        # Map experiment type shortcuts to patterns
+        exp_type = args.experiment_type.lower()
+        if exp_type in ['i', '1']:
+            # Experiment I: k-factor files (e.g., k1_analysis.txt, k5_analysis.txt)
+            analysis_files = [f for f in analysis_files if f.stem.replace('_analysis', '').startswith('k')]
+            exp_name = "Experiment I (K-Factor Scaling)"
+        elif exp_type in ['ii', '2']:
+            # Experiment II: round files (e.g., r1_analysis.txt, r2_analysis.txt)
+            analysis_files = [f for f in analysis_files if f.stem.replace('_analysis', '').startswith('r')]
+            exp_name = "Experiment II (Maximum Sustainable Utilisation)"
+        elif exp_type in ['iii', '3']:
+            # Experiment III: period files (e.g., p0_0100_analysis.txt, p0_5000_analysis.txt)
+            analysis_files = [f for f in analysis_files if f.stem.replace('_analysis', '').startswith('p')]
+            exp_name = "Experiment III (Overhead Efficiency Comparison)"
+        
+        if not analysis_files:
+            print(f"✗ No analysis files found for {exp_name}!")
+            return 1
+        
+        print(f"Processing {exp_name}")
+    
+    print(f"\nFound {len(analysis_files)} analysis files")
+    
+    if args.experiment:
+        # Experiment mode: group by model type, organize by k-factor
+        config_data = None
+        if args.config:
+            import json
+            with open(args.config, 'r') as f:
+                config_data = json.load(f)
+        
+        results_by_model = process_experiment_results(analysis_files, config_data)
+        wb = create_experiment_workbook(results_by_model, config_data)
+        add_experiment_ii_summary_sheet(wb, results_by_model)
+        output_filename = args.output or 'experiment_results.xlsx'
+    else:
+        # Standard mode: one sheet per analysis file
+        wb = create_standard_workbook(analysis_files)
+        output_filename = args.output or 'mast_analysis_results.xlsx'
+    
+    # Save Excel file in reports subdirectory
+    reports_dir = output_dir / 'reports'
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    excel_path = reports_dir / output_filename
+    wb.save(excel_path)
+    
+    print(f"\n{'='*80}")
+    print(f"✓ Created Excel file: {excel_path}")
+    print(f"  Total sheets: {len(wb.sheetnames)}")
+    print(f"{'='*80}")
+    
+    return 0
+
+
+if __name__ == "__main__":
+    exit(main())

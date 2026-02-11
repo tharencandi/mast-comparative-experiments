@@ -1,0 +1,1739 @@
+import json
+import os
+
+# Load WCET values from JSON file
+script_dir = os.path.dirname(os.path.abspath(__file__))
+wcet_file = os.path.join(script_dir, 'wcet_values.json')
+
+with open(wcet_file, 'r') as f:
+    wcet_data = json.load(f)
+
+
+def generate_rtic_independent_model():
+    """Generate RTIC independent transaction model with simplified operations."""
+    pr = wcet_data['rtic']['processing_resources']
+    ops = wcet_data['rtic']['operations']
+    
+    template = f"""
+-- rtic offset bases simplified operations.
+-- cannot run new wcet experiments from this model alone
+-- must re run WCET analysis.
+
+Model (
+   Model_Name  => RTIC_application_offset_based_simplified,
+   Model_Date  => 2025-03-09);
+
+-- =============================================================================
+-- Processing Resources
+-- =============================================================================
+-- The system uses a single ARM Cortex-M4 processor (STM32F429I-Discovery board)
+-- with specific interrupt priority ranges and system timer configuration.
+-- Task priorities span from 1 to 240, while interrupt priorities go from 241 to 255.
+-- =============================================================================
+
+Processing_Resource (
+	Type 				=> Regular_Processor,
+	Name 				=> cpu,
+	Max_Interrupt_Priority		=> 255,
+	Min_Interrupt_Priority		=> 241,
+	Worst_ISR_Switch 		=> {pr['worst_isr_switch']}, -- from article
+	System_Timer 			=> 
+	    (Type               => Ticker,
+             Worst_Overhead 	=> {pr['system_timer_worst_overhead']}, --from paper (ada)
+             Period           => 0.001000),
+	Speed_Factor 			=> 1.00);
+
+-- =============================================================================
+-- Scheduler Configuration
+-- =============================================================================
+-- Primary scheduler implementing Fixed Priority Scheduling (FPS) with preemptive
+-- scheduling policy. The scheduler manages CPU processing capacity and handles
+-- context switching overhead. Context switch overhead is measured as time to set
+-- the context switch interrupt Pend_SV as pending and execution of Pend_SV_Handler.
+-- =============================================================================
+
+Scheduler (
+	Type 			=> Primary_Scheduler,
+	Name 			=> fps,
+	Host 			=> cpu,
+	Policy 			=> (
+		Type 			=> Fixed_Priority,
+		Worst_Context_Switch 	=> {pr['worst_context_switch']}, -- from article: to do measure myself
+		Max_Priority 		=> 240,
+		Min_Priority 		=> 1));
+
+-- =============================================================================
+-- Scheduling Servers (Tasks)
+-- =============================================================================
+-- Each scheduling server represents a schedulable entity (task/thread) in the system.
+-- Priorities are assigned based on Deadline Monotonic scheduling, which is optimal
+-- for fixed priority algorithms. The periodic process has higher priority than
+-- sporadic processes to ensure guaranteed work is performed in preference to
+-- subsidiary activities.
+-- =============================================================================
+
+-- Regular_Producer: Cyclic task with period 1000ms, deadline 500ms, priority 7
+-- Handles orders for variable amount of workload and farms excess load to
+-- supporting sporadic processes when request level exceeds threshold.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> regular_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 7,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- On_Call_Producer: Sporadic task with min interarrival 3000ms, deadline 800ms, priority 5
+-- Supporting sporadic process that handles excess workload when Regular_Producer
+-- request level exceeds threshold. Activated by Regular_Producer every 3 jobs.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> on_call_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 5,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> activation_log_reader,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 3,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- External_Event_Server: Interrupt sporadic task with min interarrival 5000ms, deadline 100ms, priority 11
+-- Highest priority task that handles interrupt requests from external manual push-button.
+-- Records entries in activation log for each interrupt treatment.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> external_event_server,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 11,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+
+-- =============================================================================
+-- Shared Resources (Protected Objects)
+-- =============================================================================
+-- Shared resources represent protected objects that ensure mutually exclusive access
+-- to shared data. They use the Immediate Priority Ceiling Protocol (IPCP) which
+-- prevents deadlock and reduces blocking to minimum value. Each task can be blocked
+-- at most once for the duration of a critical section, no matter how many jobs
+-- conflict with it.
+-- =============================================================================
+
+
+-- we model global critical section as a shared resources with the systems highest priority
+-- i hope this fucking is allowed by MAST yet to find out.
+Shared_Resource (
+	Type => Immediate_Ceiling_Resource,
+	Name => global_critical_section, 
+	Ceiling => 255,
+	Preassigned => YES);
+
+-- Activation_Log: Shared log between External_Event_Server (write) and Activation_Log_Reader (read)
+-- RTIC performs immediate ceiling priority for the resource of the max 
+-- of the tasks that access it therefore, we set to the External_Event_Server priority 11
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> activation_log,
+	Ceiling 	=> 11, 
+	Preassigned 	=> YES);
+
+
+-- =============================================================================
+-- Operations
+-- =============================================================================
+-- Operations represent pieces of code to be executed by the processor. Three types
+-- are used in this model:
+-- - Simple: Basic code or message execution
+-- - Enclosing: Operations that include runtime overhead for protected method calls
+-- - Composite: Operations composed of ordered sequences of other operations
+-- =============================================================================
+
+
+-- =============================================================================
+-- REGULAR PRODUCER OPERATIONS
+-- =============================================================================
+--  - regular_producer_small_whestone
+-- 	- channel_try_send_critical_section
+--	- request_buffer_try_send
+--	- signal_write_critical_section
+-- 	- signal_write
+--  - regular_producer_operation
+--  - delay_until_overhead
+--  - regular_producer
+-- =============================================================================
+
+
+Operation (
+	Type => Simple,
+	Name => regular_producer_small_whestone,
+	Worst_Case_Execution_Time => {ops['regular_producer_small_whestone']}
+);
+
+Operation (
+	Type => Simple,
+	Name => channel_try_send_critical_section,
+	Worst_Case_Execution_Time => {ops['channel_try_send_critical_section']} 
+	,
+	Shared_Resources_List => (global_critical_section)
+
+	Type => Enclosing,
+	Name => request_buffer_try_send,
+	Worst_Case_Execution_Time 	=> {ops['request_buffer_try_send']},
+);
+	Composite_Operation_List => (
+"""
+    return template
+		channel_try_send_critical_section
+	)
+def generate_ada_independent_model():
+    """Generate Ada independent transaction model with simplified operations."""
+    pr = wcet_data['ada']['processing_resources']
+    ops = wcet_data['ada']['operations']
+    
+    template = f"""-- =============================================================================
+-- MAST Model for Ravenscar Independent Application
+-- =============================================================================
+-- This model represents a hard real-time application built with the Ravenscar 
+-- profile of Ada programming language, running on a real-time kernel of reduced 
+-- size and complexity. The application includes several independent tasks.
+--
+-- The system is comprised of:
+-- - A periodic process that handles orders for variable workload
+-- - Sporadic processes that handle excess load when threshold is exceeded
+-- - Interrupt handling for external push-button requests
+-- - Activation logging and monitoring capabilities
+--
+-- Independent Task Model Analysis technique is used for Fixed-Priority Scheduling (FPS)
+-- scheduling with evaluation of response times, jitters, and blocking times.
+-- =============================================================================
+
+Model (
+   Model_Name  => Ravenscar_Application_Independent,
+   Model_Date  => 2025-03-09);
+
+-- =============================================================================
+-- Processing Resources
+-- =============================================================================
+
+Processing_Resource (
+	Type 				=> Regular_Processor,
+	Name 				=> cpu,
+	Max_Interrupt_Priority		=> 255,
+	Min_Interrupt_Priority		=> 241,
+	Worst_ISR_Switch 		=> {pr['worst_isr_switch']},
+	System_Timer 			=> 
+	    (Type               => Ticker,
+             Worst_Overhead 	=> {pr['system_timer_worst_overhead']},
+             Period           => 0.001000),
+	Speed_Factor 			=> 1.00);
+
+-- =============================================================================
+-- Scheduler Configuration
+-- =============================================================================
+
+Scheduler (
+	Type 			=> Primary_Scheduler,
+	Name 			=> fps,
+	Host 			=> cpu,
+	Policy 			=> (
+		Type 			=> Fixed_Priority,
+		Worst_Context_Switch 	=> {pr['worst_context_switch']},
+		Max_Priority 		=> 240,
+		Min_Priority 		=> 1));
+
+-- =============================================================================
+-- Scheduling Servers (Tasks)
+-- =============================================================================
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> regular_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 7,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> on_call_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 5,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> activation_log_reader,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 3,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> external_event_server,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 11,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- =============================================================================
+-- Shared Resources (Protected Objects)
+-- =============================================================================
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> request_buffer,
+	Ceiling 	=> 9,
+	Preassigned 	=> YES);
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> activation_log,
+	Ceiling 	=> 13,
+	Preassigned 	=> YES);
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> event_queue,
+	Ceiling 	=> 241,
+	Preassigned 	=> YES);
+
+-- =============================================================================
+-- Operations
+-- =============================================================================
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rb_deposit,
+	Worst_Case_Execution_Time 	=> {ops['rb_deposit']},
+	Shared_Resources_To_Lock 	=> (request_buffer),
+	Shared_Resources_To_Unlock 	=> (request_buffer));
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rb_extract,
+	Worst_Case_Execution_Time 	=> {ops['rb_extract']},
+	Shared_Resources_To_Lock 	=> (request_buffer),
+	Shared_Resources_To_Unlock 	=> (request_buffer));
+
+Operation (
+    Type        => Simple,
+    Name        => al_read,
+	Worst_Case_Execution_Time => {ops['alr_read']},
+    Shared_Resources_To_Lock => (activation_log),
+    Shared_Resources_To_Unlock => (activation_log));
+
+Operation (
+    Type        => Simple,
+    Name        => al_write,
+	Worst_Case_Execution_Time => {ops['eesp_al_write']},
+    Shared_Resources_To_Lock => (activation_log),
+    Shared_Resources_To_Unlock => (activation_log));
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> ocp_start,
+	Worst_Case_Execution_Time 	=> {ops['ocp_start']},
+	Composite_Operation_List 	=> (rb_deposit));
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> rb_extract_enclosing,
+	Worst_Case_Execution_Time 	=> {ops['rb_extract_enclosing']},
+	Composite_Operation_List 	=> (rb_extract));
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rp_small_whetstone,
+	Worst_Case_Execution_Time 	=> {ops['rp_small_whetstone']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> due_activation,
+	Worst_Case_Execution_Time 	=> {ops['due_activation']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> check_due,
+	Worst_Case_Execution_Time 	=> {ops['check_due']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> alr_signal,
+	Worst_Case_Execution_Time 	=> {ops['alr_signal']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> put_line,
+	Worst_Case_Execution_Time 	=> {ops['put_line']});
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> rp_operation,
+	Composite_Operation_List 	=> (
+		rp_small_whetstone,
+		due_activation,
+		ocp_start,
+		check_due,
+		alr_signal,
+		put_line));
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> overrun_detection,
+	Worst_Case_Execution_Time 	=> {ops['overrun_detection']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> delay_until,
+	Worst_Case_Execution_Time 	=> {ops['delay_until']});
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> ocp_operation,
+	Composite_Operation_List 	=> (
+		rb_extract_enclosing,
+		put_line));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> alr_operation,
+	Composite_Operation_List 	=> (
+		put_line));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> ees_operation,
+	Composite_Operation_List 	=> (
+		put_line));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> regular_producer,
+	Composite_Operation_List 	=> (
+		overrun_detection,
+		rp_operation,
+		delay_until));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> on_call_producer,
+	Composite_Operation_List 	=> (
+		overrun_detection,
+		ocp_operation,
+		delay_until));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> activation_log_reader,
+	Composite_Operation_List 	=> (
+		overrun_detection,
+		alr_operation,
+		delay_until));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> external_event_server,
+	Composite_Operation_List 	=> (
+		overrun_detection,
+		ees_operation,
+		delay_until));
+
+-- =============================================================================
+-- Transactions
+-- =============================================================================
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> rp_transaction,
+	External_Events => (
+		(Type 		=> Periodic,
+		 Name 		=> e1,
+		 Period 	=> 1.000,
+		 Max_Jitter 	=> 0.000,
+		 Phase 		=> 0.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> rpo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.500000,
+			Referenced_Event => e1))),
+	Event_Handlers => (
+		(Type 			=> System_Timed_Activity,
+		 Input_Event 		=> e1,
+		 Output_Event 		=> rpo1,
+		 Activity_Operation 	=> regular_producer,
+		 Activity_Server 	=> regular_producer)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> ocp_transaction,
+	External_Events => (
+		(Type 		=> Sporadic,
+		 Name 		=> ocp_activation,
+		 Min_Interarrival => 3.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> ocpo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.800000,
+			Referenced_Event => ocp_activation))),
+	Event_Handlers => (
+		(Type 			=> Activity,
+		 Input_Event 		=> ocp_activation,
+		 Output_Event 		=> ocpo1,
+		 Activity_Operation 	=> on_call_producer,
+		 Activity_Server 	=> on_call_producer)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> alr_transaction,
+	External_Events => (
+		(Type 		=> Sporadic,
+		 Name 		=> alr_activation,
+		 Min_Interarrival => 3.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> alro1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 1.000000,
+			Referenced_Event => alr_activation))),
+	Event_Handlers => (
+		(Type 			=> Activity,
+		 Input_Event 		=> alr_activation,
+		 Output_Event 		=> alro1,
+		 Activity_Operation 	=> activation_log_reader,
+		 Activity_Server 	=> activation_log_reader)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> interrupt_transaction,
+	External_Events => (
+		(Type 		=> Sporadic,
+		 Name 		=> button_click,
+		 Avg_Interarrival => 0.000,
+		 Distribution 	=> UNIFORM,
+		 Min_Interarrival => 5.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> eqo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.100000,
+			Referenced_Event => button_click))),
+	Event_Handlers => (
+		(Type 			=> Activity,
+		 Input_Event 		=> button_click,
+		 Output_Event 		=> eqo1,
+		 Activity_Operation 	=> external_event_server,
+		 Activity_Server 	=> external_event_server)));
+
+"""
+    return template
+
+
+def generate_ada_offset_model():
+    """Generate Ada offset-based transaction model with precedence constraints."""
+    pr = wcet_data['ada']['processing_resources']
+    ops = wcet_data['ada']['operations']
+    
+    template = f"""-- =============================================================================
+-- MAST Model for Ravenscar Offset-Based Application
+-- =============================================================================
+-- This model represents a hard real-time application built with the Ravenscar 
+-- profile of Ada programming language with precedence-constrained task activation.
+--
+-- The system is comprised of:
+-- - A periodic process that handles orders for variable workload
+-- - Sporadic processes that handle excess load when threshold is exceeded
+-- - Interrupt handling for external push-button requests
+-- - Activation logging and monitoring capabilities
+--
+-- Offset Based Approximate with Precedence Relations Analysis technique is used
+-- for Fixed-Priority Scheduling (FPS) scheduling with evaluation of 
+-- response times, jitters, and blocking times.
+-- =============================================================================
+
+Model (
+   Model_Name  => Ravenscar_Application_Offset,
+   Model_Date  => 2025-03-09);
+
+-- =============================================================================
+-- Processing Resources
+-- =============================================================================
+
+Processing_Resource (
+	Type 				=> Regular_Processor,
+	Name 				=> cpu,
+	Max_Interrupt_Priority		=> 255,
+	Min_Interrupt_Priority		=> 241,
+	Worst_ISR_Switch 		=> {pr['worst_isr_switch']},
+	System_Timer 			=> 
+	    (Type               => Ticker,
+             Worst_Overhead 	=> {pr['system_timer_worst_overhead']},
+             Period           => 0.001000),
+	Speed_Factor 			=> 1.00);
+
+-- =============================================================================
+-- Scheduler Configuration
+-- =============================================================================
+
+Scheduler (
+	Type 			=> Primary_Scheduler,
+	Name 			=> fps,
+	Host 			=> cpu,
+	Policy 			=> (
+		Type 			=> Fixed_Priority,
+		Worst_Context_Switch 	=> {pr['worst_context_switch']},
+		Max_Priority 		=> 240,
+		Min_Priority 		=> 1));
+
+-- =============================================================================
+-- Scheduling Servers (Tasks)
+-- =============================================================================
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> regular_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 7,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> on_call_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 5,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> activation_log_reader,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 3,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> external_event_server,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 11,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- =============================================================================
+-- Shared Resources (Protected Objects)
+-- =============================================================================
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> request_buffer,
+	Ceiling 	=> 9,
+	Preassigned 	=> YES);
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> activation_log,
+	Ceiling 	=> 13,
+	Preassigned 	=> YES);
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> event_queue,
+	Ceiling 	=> 241,
+	Preassigned 	=> YES);
+
+-- =============================================================================
+-- Operations
+-- =============================================================================
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rb_deposit,
+	Worst_Case_Execution_Time 	=> {ops['rb_deposit']},
+	Shared_Resources_To_Lock 	=> (request_buffer),
+	Shared_Resources_To_Unlock 	=> (request_buffer));
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rb_extract,
+	Worst_Case_Execution_Time 	=> {ops['rb_extract']},
+	Shared_Resources_To_Lock 	=> (request_buffer),
+	Shared_Resources_To_Unlock 	=> (request_buffer));
+
+Operation (
+    Type        => Simple,
+    Name        => al_read,
+	Worst_Case_Execution_Time => {ops['alr_read']},
+    Shared_Resources_To_Lock => (activation_log),
+    Shared_Resources_To_Unlock => (activation_log));
+
+Operation (
+    Type        => Simple,
+    Name        => al_write,
+	Worst_Case_Execution_Time => {ops['eesp_al_write']},
+    Shared_Resources_To_Lock => (activation_log),
+    Shared_Resources_To_Unlock => (activation_log));
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> ocp_start,
+	Worst_Case_Execution_Time 	=> {ops['ocp_start']},
+	Composite_Operation_List 	=> (rb_deposit));
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> rb_extract_enclosing,
+	Worst_Case_Execution_Time 	=> {ops['rb_extract_enclosing']},
+	Composite_Operation_List 	=> (rb_extract));
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rp_small_whetstone,
+	Worst_Case_Execution_Time 	=> {ops['rp_small_whetstone']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> due_activation,
+	Worst_Case_Execution_Time 	=> {ops['due_activation']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> check_due,
+	Worst_Case_Execution_Time 	=> {ops['check_due']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> alr_signal,
+	Worst_Case_Execution_Time 	=> {ops['alr_signal']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> put_line,
+	Worst_Case_Execution_Time 	=> {ops['put_line']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> ocp_small_whetstone,
+	Worst_Case_Execution_Time 	=> {ops['ocp_small_whetstone']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> alr_small_whetstone,
+	Worst_Case_Execution_Time 	=> {ops['alr_small_whetstone']});
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> rp_operation,
+	Composite_Operation_List 	=> (
+		rp_small_whetstone,
+		due_activation,
+		ocp_start,
+		check_due,
+		alr_signal,
+		put_line));
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> overrun_detection,
+	Worst_Case_Execution_Time 	=> {ops['overrun_detection']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> delay_until,
+	Worst_Case_Execution_Time 	=> {ops['delay_until']});
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> ocp_operation,
+	Composite_Operation_List 	=> (
+		ocp_small_whetstone,
+		put_line));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> alr_operation,
+	Composite_Operation_List 	=> (
+        alr_small_whetstone,
+        al_read,
+		put_line));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> ees_operation,
+	Composite_Operation_List 	=> (
+		al_write));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> regular_producer,
+	Composite_Operation_List 	=> (
+		overrun_detection,
+		rp_operation,
+		delay_until));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> on_call_producer,
+	Composite_Operation_List 	=> (
+		overrun_detection,
+        rb_extract_enclosing,
+		ocp_operation));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> activation_log_reader,
+	Composite_Operation_List 	=> (
+        overrun_detection,
+		alr_operation));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> external_event_server,
+	Composite_Operation_List 	=> (
+        overrun_detection,
+		ees_operation));
+
+-- =============================================================================
+-- Transactions
+-- =============================================================================
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> rp_transaction_standalone,
+	External_Events => (
+		(Type 		=> Periodic,
+		 Name 		=> e1,
+		 Period 	=> 3.000,
+		 Max_Jitter 	=> 0.000,
+		 Phase 		=> 0.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> rpo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.500000,
+			Referenced_Event => e1))),
+	Event_Handlers => (
+		(Type 			=> System_Timed_Activity,
+		 Input_Event 		=> e1,
+		 Output_Event 		=> rpo1,
+		 Activity_Operation 	=> regular_producer,
+		 Activity_Server 	=> regular_producer)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> regular_on_call_chain,
+	External_Events => (
+		(Type 		=> Periodic,
+		 Name 		=> e2,
+		 Period 	=> 3.000,
+		 Max_Jitter 	=> 0.000,
+		 Phase 		=> 1.000)),
+        
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> rpo2,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 1.500000,
+			Referenced_Event => e2)),
+        (Type 	=> Regular,
+		 Name 	=> ocpo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 2.300000,
+			Referenced_Event => e2)),
+        ),
+	Event_Handlers => (
+        (Type 			=> Offset,
+		 Input_Event 		=> e2,
+		 Output_Event 		=> rpo2,
+		 Activity_Operation 	=> regular_producer,
+		 Activity_Server 	=> regular_producer,
+		 Offset_Value		=> 0.000),
+
+		(Type 			=> System_Timed_Activity,
+		 Input_Event 		=> rpo2,
+		 Output_Event 		=> ocpo1,
+		 Activity_Operation 	=> on_call_producer,
+		 Activity_Server 	=> on_call_producer)
+        )
+    
+    );
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> regular_alr_chain,
+	External_Events => (
+		(Type 		=> Periodic,
+		 Name 		=> e3,
+		 Period 	=> 3.000,
+		 Max_Jitter 	=> 0.000,
+		 Phase 		=> 2.000)),
+        
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> rpo3,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 2.500000,
+			Referenced_Event => e3)),
+        (Type 	=> Regular,
+		 Name 	=> alro1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 3.500000,
+			Referenced_Event => e3)),
+        ),
+	Event_Handlers => (
+        (Type 			=> Offset,
+		 Input_Event 		=> e3,
+		 Output_Event 		=> rpo3,
+		 Activity_Operation 	=> regular_producer,
+		 Activity_Server 	=> regular_producer,
+		 Offset_Value		=> 0.000),
+
+		(Type 			=> System_Timed_Activity,
+		 Input_Event 		=> rpo3,
+		 Output_Event 		=> alro1,
+		 Activity_Operation 	=> activation_log_reader,
+		 Activity_Server 	=> activation_log_reader)
+        )
+    
+    );
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> interrupt_transaction,
+	External_Events => (
+		(Type 		=> Sporadic,
+		 Name 		=> button_click,
+		 Avg_Interarrival => 0.000,
+		 Distribution 	=> UNIFORM,
+		 Min_Interarrival => 5.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> eqo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.100000,
+			Referenced_Event => button_click))),
+	Event_Handlers => (
+		(Type 			=> Activity,
+		 Input_Event 		=> button_click,
+		 Output_Event 		=> eqo1,
+		 Activity_Operation 	=> external_event_server,
+		 Activity_Server 	=> external_event_server)));
+
+"""
+    return template
+
+
+);
+
+Operation (
+	Type => Simple,
+	Name => signal_write_critical_section,
+	Worst_Case_Execution_Time => {ops['signal_write_critical_section']}
+	,
+	Shared_Resources_List => (global_critical_section)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => signal_write,
+	Worst_Case_Execution_Time => {ops['signal_write']},
+	Composite_Operation_List => (signal_write_critical_section)
+);
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> regular_producer_operation,
+	Worst_Case_Execution_Time	=> {ops['regular_producer_operation']},
+	Composite_Operation_List 	=> (
+		regular_producer_small_whestone,
+		request_buffer_try_send,
+		signal_write)
+);
+
+Operation (
+	Type => Simple,
+	Name => delay_until_overhead,
+	Worst_Case_Execution_Time => {ops['delay_until_overhead']}
+);
+
+Operation (
+	Type => Composite,
+	Name => regular_producer,
+	Composite_Operation_List => (
+		regular_producer_operation,
+		delay_until_overhead
+	)
+);
+
+-- =============================================================================
+-- ON CALL PRODUCER OPERATIONS
+-- =============================================================================
+--  - on_call_producer_small_whestone
+-- 	- on_call_producer_operation
+--  - channel_recv_critical_section
+-- 	- request_buffer_recv
+--  - on_call_producer
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => on_call_producer_small_whestone,
+	Worst_Case_Execution_Time => {ops['on_call_producer_small_whestone']}
+);
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> on_call_producer_operation,
+	Worst_Case_Execution_Time 	=> {ops['on_call_producer_operation']},
+	Composite_Operation_List => (
+		on_call_producer_small_whestone
+	)
+);
+
+
+Operation (
+	Type => Simple,
+	Name => channel_recv_critical_section,
+	Worst_Case_Execution_Time => {ops['channel_recv_critical_section']}
+	,
+	Shared_Resources_List => (global_critical_section)
+);
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> request_buffer_recv,
+	Worst_Case_Execution_Time 	=> {ops['request_buffer_recv']},
+	Composite_Operation_List => (
+		channel_recv_critical_section
+	)
+);
+
+
+Operation (
+	Type 	=> Composite,
+	Name 	=> on_call_producer,
+	Composite_Operation_List => (
+		request_buffer_recv,
+		on_call_producer_operation
+	)
+);
+
+-- =============================================================================
+-- ACTIVATION LOG READER PRODUCER OPERATIONS
+-- =============================================================================
+--  - activation_log_reader_small_whetstone
+--  - activation_log_read
+--  - activation_log_reader_operation
+--  - signal_wait_critical_section
+--  - signal_wait
+--  - activation_log_reader
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => activation_log_reader_small_whetstone,
+	Worst_Case_Execution_Time => {ops['activation_log_reader_small_whetstone']}
+);
+
+Operation (
+    Type        => Simple,
+    Name        => activation_log_read,
+    Worst_Case_Execution_Time => {ops['activation_log_read']},
+	Shared_Resources_List => (activation_log)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => activation_log_reader_operation,
+	Worst_Case_Execution_Time => {ops['activation_log_reader_operation']},
+	Composite_Operation_List => (
+		activation_log_reader_small_whetstone,
+		activation_log_read
+	)
+);
+
+Operation (
+	Type => Simple,
+	Name => signal_wait_critical_section,
+	Worst_Case_Execution_Time => {ops['signal_wait_critical_section']} 
+	,
+	Shared_Resources_List => (global_critical_section)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => signal_wait,
+	Worst_Case_Execution_Time => {ops['signal_wait']},
+	Composite_Operation_List => (
+		signal_wait_critical_section
+	)
+);
+
+Operation (
+	Type 	=> Composite,
+	Name 	=> activation_log_reader,
+	Composite_Operation_List => (
+		signal_wait,
+		activation_log_reader_operation
+	)
+);
+
+-- =============================================================================
+-- EXTERNAL EVENT SERVER READER PRODUCER OPERATIONS
+-- =============================================================================
+--  - activation_log_write
+--  - external_event_server
+-- =============================================================================
+
+Operation (
+    Type        => Simple,
+    Name        => activation_log_write,
+    Worst_Case_Execution_Time =>  {ops['activation_log_write']},
+	Shared_Resources_List => (activation_log)
+);
+
+-- Force Interrupt Operation - triggers software interrupts periodically
+Operation (
+	Type => Simple,
+	Name => force_interrupt,
+	Worst_Case_Execution_Time => {ops['force_interrupt']}
+);
+
+--enquing overhead
+-- signal is valid this is a software external event server signalled by the hardware task
+Operation (
+	Type 				=> Composite,
+	Name 				=> external_event_server,
+	Composite_Operation_List => (
+		signal_write,
+		activation_log_write
+	)
+);
+
+-- =============================================================================
+-- Simplified Transactions (matching RTIC implementation)
+-- =============================================================================
+
+-- Transaction 1: Regular Producer - Periodic task with 1s period
+Transaction (
+    Type => Regular,
+    Name => regular_producer_transaction,
+    External_Events => (
+        (Type => Periodic,
+         Name => rp_timer,
+         Period => 1.000,  -- Fixed: was 3.000
+         Max_Jitter => 0.000,
+         Phase => 0.100)), -- 100ms start offset
+    Internal_Events => (
+        (Type => Regular,
+         Name => rp_job,
+         Timing_Requirements => (
+            Type => Hard_Global_Deadline,
+            Deadline => 0.500,  -- 500ms deadline
+            Referenced_Event => rp_timer))),
+    Event_Handlers => (
+        (Type => System_Timed_Activity,
+         Input_Event => rp_timer,
+         Output_Event => rp_job,
+         Activity_Operation => regular_producer,
+         Activity_Server => regular_producer)));
+
+-- Transaction 2: On-Call Producer - Sporadic task triggered by Regular Producer
+Transaction (
+    Type => Regular,
+    Name => on_call_producer_transaction,
+    External_Events => (
+        (Type => Sporadic,
+         Name => ocp_trigger,
+         Min_Interarrival => 3.000)),  -- Can be triggered every 1s
+    Internal_Events => (
+        (Type => Regular,
+         Name => ocp_job,
+         Timing_Requirements => (
+            Type => Hard_Global_Deadline,
+            Deadline => 0.800,  -- 800ms deadline
+            Referenced_Event => ocp_trigger))),
+    Event_Handlers => (
+        (Type => Activity,
+         Input_Event => ocp_trigger,
+         Output_Event => ocp_job,
+         Activity_Operation => on_call_producer,
+         Activity_Server => on_call_producer)));
+
+-- Transaction 3: Activation Log Reader - Sporadic task triggered by Regular Producer
+Transaction (
+    Type => Regular,
+    Name => activation_log_reader_transaction,
+    External_Events => (
+        (Type => Sporadic,
+         Name => alr_trigger,
+         Min_Interarrival => 3.000)),  -- Can be triggered every 1s
+    Internal_Events => (
+        (Type => Regular,
+         Name => alr_job,
+         Timing_Requirements => (
+            Type => Hard_Global_Deadline,
+            Deadline => 1.000,  -- 1000ms deadline
+            Referenced_Event => alr_trigger))),
+    Event_Handlers => (
+        (Type => Activity,
+         Input_Event => alr_trigger,
+         Output_Event => alr_job,
+         Activity_Operation => activation_log_reader,
+         Activity_Server => activation_log_reader)));
+
+-- Transaction 4: External Event Server - Interrupt-driven sporadic task
+Transaction (
+    Type => Regular,
+    Name => external_event_transaction,
+    External_Events => (
+        (Type => Sporadic,
+         Name => button_interrupt,
+         Avg_Interarrival => 0.000,
+		 Distribution 	=> UNIFORM,
+		 Min_Interarrival => 5.000)),
+    Internal_Events => (
+        (Type => Regular,
+         Name => ees_job,
+         Timing_Requirements => (
+            Type => Hard_Global_Deadline,
+            Deadline => 0.100,  -- 100ms deadline
+            Referenced_Event => button_interrupt))),
+    Event_Handlers => (
+        (Type => Activity,
+         Input_Event => button_interrupt,
+         Output_Event => ees_job,
+         Activity_Operation => external_event_server,
+         Activity_Server => external_event_server)));
+
+"""
+    return template
+
+
+def generate_rtic_offset_model():
+    """Generate RTIC offset-based transaction model with precedence constraints."""
+    pr = wcet_data['rtic']['processing_resources']
+    ops = wcet_data['rtic']['operations']
+    
+    template = f"""
+-- rtic offset bases simplified operations.
+-- cannot run new wcet experiments from this model alone
+-- must re run WCET analysis.
+
+Model (
+   Model_Name  => RTIC_application_offset_based_simplified,
+   Model_Date  => 2025-03-09);
+
+-- =============================================================================
+-- Processing Resources
+-- =============================================================================
+-- The system uses a single ARM Cortex-M4 processor (STM32F429I-Discovery board)
+-- with specific interrupt priority ranges and system timer configuration.
+-- Task priorities span from 1 to 240, while interrupt priorities go from 241 to 255.
+-- =============================================================================
+
+Processing_Resource (
+	Type 				=> Regular_Processor,
+	Name 				=> cpu,
+	Max_Interrupt_Priority		=> 255,
+	Min_Interrupt_Priority		=> 241,
+	Worst_ISR_Switch 		=> {pr['worst_isr_switch']},
+	System_Timer 			=> 
+	    (Type               => Ticker,
+             Worst_Overhead 	=> {pr['system_timer_worst_overhead']},
+             Period           => 0.001000),
+	Speed_Factor 			=> 1.00);
+
+-- =============================================================================
+-- Scheduler Configuration
+-- =============================================================================
+-- Primary scheduler implementing Fixed Priority Scheduling (FPS) with preemptive
+-- scheduling policy. The scheduler manages CPU processing capacity and handles
+-- context switching overhead. Context switch overhead is measured as time to set
+-- the context switch interrupt Pend_SV as pending and execution of Pend_SV_Handler.
+-- =============================================================================
+
+Scheduler (
+	Type 			=> Primary_Scheduler,
+	Name 			=> fps,
+	Host 			=> cpu,
+	Policy 			=> (
+		Type 			=> Fixed_Priority,
+		Worst_Context_Switch 	=> {pr['worst_context_switch']},
+		Max_Priority 		=> 240,
+		Min_Priority 		=> 1));
+
+-- =============================================================================
+-- Scheduling Servers (Tasks)
+-- =============================================================================
+-- Each scheduling server represents a schedulable entity (task/thread) in the system.
+-- Priorities are assigned based on Deadline Monotonic scheduling, which is optimal
+-- for fixed priority algorithms. The periodic process has higher priority than
+-- sporadic processes to ensure guaranteed work is performed in preference to
+-- subsidiary activities.
+-- =============================================================================
+
+-- Regular_Producer: Cyclic task with period 1000ms, deadline 500ms, priority 7
+-- Handles orders for variable amount of workload and farms excess load to
+-- supporting sporadic processes when request level exceeds threshold.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> regular_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 7,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- On_Call_Producer: Sporadic task with min interarrival 3000ms, deadline 800ms, priority 5
+-- Supporting sporadic process that handles excess workload when Regular_Producer
+-- request level exceeds threshold. Activated by Regular_Producer every 3 jobs.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> on_call_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 5,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> activation_log_reader,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 3,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- External_Event_Server: Interrupt sporadic task with min interarrival 5000ms, deadline 100ms, priority 11
+-- Highest priority task that handles interrupt requests from external manual push-button.
+-- Records entries in activation log for each interrupt treatment.
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> external_event_server,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 11,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- =============================================================================
+-- Shared Resources (Protected Objects)
+-- =============================================================================
+-- Shared resources represent protected objects that ensure mutually exclusive access
+-- to shared data. They use the Immediate Priority Ceiling Protocol (IPCP) which
+-- prevents deadlock and reduces blocking to minimum value. Each task can be blocked
+-- at most once for the duration of a critical section, no matter how many jobs
+-- conflict with it.
+-- =============================================================================
+
+
+-- we model global critical section as a shared resources with the systems highest priority
+Shared_Resource (
+	Type => Immediate_Ceiling_Resource,
+	Name => global_critical_section, 
+	Ceiling => 255,
+	Preassigned => YES);
+
+-- Activation_Log: Shared log between External_Event_Server (write) and Activation_Log_Reader (read)
+-- RTIC performs immediate ceiling priority for the resource of the max 
+-- of the tasks that access it therefore, we set to the External_Event_Server priority 11
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> activation_log,
+	Ceiling 	=> 11, 
+	Preassigned 	=> YES);
+
+
+-- =============================================================================
+-- Operations
+-- =============================================================================
+-- Operations represent pieces of code to be executed by the processor. Three types
+-- are used in this model:
+-- - Simple: Basic code or message execution
+-- - Enclosing: Operations that include runtime overhead for protected method calls
+-- - Composite: Operations composed of ordered sequences of other operations
+-- =============================================================================
+
+
+-- =============================================================================
+-- REGULAR PRODUCER OPERATIONS
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => regular_producer_small_whestone,
+	Worst_Case_Execution_Time => {ops['regular_producer_small_whestone']}
+);
+
+Operation (
+	Type => Simple,
+	Name => channel_try_send_critical_section,
+	Worst_Case_Execution_Time => {ops['channel_try_send_critical_section']},
+	Shared_Resources_List => (global_critical_section)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => request_buffer_try_send,
+	Worst_Case_Execution_Time 	=> {ops['request_buffer_try_send']},
+	Composite_Operation_List => (
+		channel_try_send_critical_section
+	)
+);
+
+Operation (
+	Type => Simple,
+	Name => signal_write_critical_section,
+	Worst_Case_Execution_Time => {ops['signal_write_critical_section']},
+	Shared_Resources_List => (global_critical_section)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => signal_write,
+	Worst_Case_Execution_Time => {ops['signal_write']},
+	Composite_Operation_List => (signal_write_critical_section)
+);
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> regular_producer_operation,
+	Worst_Case_Execution_Time	=> {ops['regular_producer_operation']},
+	Composite_Operation_List 	=> (
+		regular_producer_small_whestone,
+		request_buffer_try_send,
+		signal_write)
+);
+
+Operation (
+	Type => Simple,
+	Name => delay_until_overhead,
+	Worst_Case_Execution_Time => {ops['delay_until_overhead']}
+);
+
+Operation (
+	Type => Composite,
+	Name => regular_producer,
+	Composite_Operation_List => (
+		regular_producer_operation,
+		delay_until_overhead
+	)
+);
+
+-- =============================================================================
+-- ON CALL PRODUCER OPERATIONS
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => on_call_producer_small_whestone,
+	Worst_Case_Execution_Time => {ops['on_call_producer_small_whestone']}
+);
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> on_call_producer_operation,
+	Worst_Case_Execution_Time 	=> {ops['on_call_producer_operation']},
+	Composite_Operation_List => (
+		on_call_producer_small_whestone
+	)
+);
+
+Operation (
+	Type => Simple,
+	Name => channel_recv_critical_section,
+	Worst_Case_Execution_Time => {ops['channel_recv_critical_section']},
+	Shared_Resources_List => (global_critical_section)
+);
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> request_buffer_recv,
+	Worst_Case_Execution_Time 	=> {ops['request_buffer_recv']},
+	Composite_Operation_List => (
+		channel_recv_critical_section
+	)
+);
+
+Operation (
+	Type 	=> Composite,
+	Name 	=> on_call_producer,
+	Composite_Operation_List => (
+		request_buffer_recv,
+		on_call_producer_operation
+	)
+);
+
+-- =============================================================================
+-- ACTIVATION LOG READER PRODUCER OPERATIONS
+-- =============================================================================
+
+Operation (
+	Type => Simple,
+	Name => activation_log_reader_small_whetstone,
+	Worst_Case_Execution_Time => {ops['activation_log_reader_small_whetstone']}
+);
+
+Operation (
+    Type        => Simple,
+    Name        => activation_log_read,
+    Worst_Case_Execution_Time => {ops['activation_log_read']},
+	Shared_Resources_List => (activation_log)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => activation_log_reader_operation,
+	Worst_Case_Execution_Time => {ops['activation_log_reader_operation']},
+	Composite_Operation_List => (
+		activation_log_reader_small_whetstone,
+		activation_log_read
+	)
+);
+
+Operation (
+	Type => Simple,
+	Name => signal_wait_critical_section,
+	Worst_Case_Execution_Time => {ops['signal_wait_critical_section']},
+	Shared_Resources_List => (global_critical_section)
+);
+
+Operation (
+	Type => Enclosing,
+	Name => signal_wait,
+	Worst_Case_Execution_Time => {ops['signal_wait']},
+	Composite_Operation_List => (
+		signal_wait_critical_section
+	)
+);
+
+Operation (
+	Type 	=> Composite,
+	Name 	=> activation_log_reader,
+	Composite_Operation_List => (
+		signal_wait,
+		activation_log_reader_operation
+	)
+);
+
+-- =============================================================================
+-- EXTERNAL EVENT SERVER READER PRODUCER OPERATIONS
+-- =============================================================================
+
+Operation (
+    Type        => Simple,
+    Name        => activation_log_write,
+    Worst_Case_Execution_Time =>  {ops['activation_log_write']},
+	Shared_Resources_List => (activation_log)
+);
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> external_event_server,
+	Composite_Operation_List => (
+		signal_write,
+		activation_log_write
+	)
+);
+
+-- =============================================================================
+-- Transactions
+-- =============================================================================
+
+-- A) Standalone Regular_Producer (Fig. 14)
+Transaction (
+  Type => Regular,
+  Name => rp_transaction_standalone,
+  External_Events => (
+    (Type => Periodic, Name => e1, Period => 3.000, Max_Jitter => 0.000, Phase => 0.000)
+  ),
+  Internal_Events => (
+    (Type => Regular, Name => rpo1,
+     Timing_Requirements => (
+       Type => Hard_Global_Deadline, Deadline => 0.500000, Referenced_Event => e1))
+  ),
+  Event_Handlers => (
+    (Type => System_Timed_Activity,
+     Input_Event => e1, Output_Event => rpo1,
+     Activity_Operation => regular_producer,
+     Activity_Server => regular_producer))
+);
+
+-- B) RP → OCP with 1 s offset (Fig. 15)
+Transaction (
+  Type => Regular,
+  Name => regular_on_call_chain,
+  External_Events => (
+    (Type => Periodic, Name => e2, Period => 3.000, Max_Jitter => 0.000, Phase => 0.000)
+  ),
+  Internal_Events => (
+    (Type => Regular, Name => offset1),
+    (Type => Regular, Name => rpo2,
+     Timing_Requirements => (
+       Type => Hard_Global_Deadline, Deadline => 1.500, Referenced_Event => e2)),
+    (Type => Regular, Name => ocpo1,
+     Timing_Requirements => (
+       Type => Hard_Global_Deadline, Deadline => 2.300, Referenced_Event => e2))
+  ),
+  Event_Handlers => (
+    (Type => Offset,
+     Input_Event => e2, Output_Event => offset1,
+     Delay_Min_Interval => 1.000, Delay_Max_Interval => 1.000,
+     Referenced_Event => e2),
+
+    (Type => System_Timed_Activity,
+     Input_Event => offset1, Output_Event => rpo2,
+     Activity_Operation => regular_producer,
+     Activity_Server => regular_producer),
+
+    (Type => Activity,
+     Input_Event => rpo2, Output_Event => ocpo1,
+     Activity_Operation => on_call_producer,
+     Activity_Server => on_call_producer)
+  )
+);
+
+-- C) RP → ALR with 2 s offset (Fig. 16)
+Transaction (
+  Type => Regular,
+  Name => regular_alr_chain,
+  External_Events => (
+    (Type => Periodic, Name => e3, Period => 3.000, Max_Jitter => 0.000, Phase => 0.000)
+  ),
+  Internal_Events => (
+    (Type => Regular, Name => offset2),
+    (Type => Regular, Name => rpo3,
+     Timing_Requirements => (
+       Type => Hard_Global_Deadline, Deadline => 2.500, Referenced_Event => e3)),
+    (Type => Regular, Name => alro1,
+     Timing_Requirements => (
+       Type => Hard_Global_Deadline, Deadline => 3.500, Referenced_Event => e3))
+  ),
+  Event_Handlers => (
+    (Type => Offset,
+     Input_Event => e3, Output_Event => offset2,
+     Delay_Min_Interval => 2.000, Delay_Max_Interval => 2.000,
+     Referenced_Event => e3),
+
+    (Type => System_Timed_Activity,
+     Input_Event => offset2, Output_Event => rpo3,
+     Activity_Operation => regular_producer,
+     Activity_Server => regular_producer),
+
+    (Type => Activity,
+     Input_Event => rpo3, Output_Event => alro1,
+     Activity_Operation => activation_log_reader,
+     Activity_Server => activation_log_reader)
+  )
+);
+
+-- D) External push-button (kept as in paper)
+Transaction (
+  Type => Regular,
+  Name => interrupt_transaction,
+  External_Events => (
+    (Type => Sporadic, Name => button_click,
+     Avg_Interarrival => 0.000, Distribution => UNIFORM, Min_Interarrival => 5.000)
+  ),
+  Internal_Events => (
+    (Type => Regular, Name => eqo1,
+     Timing_Requirements => (
+       Type => Hard_Global_Deadline, Deadline => 0.100000, Referenced_Event => button_click))
+  ),
+  Event_Handlers => (
+    (Type => Activity,
+     Input_Event => button_click, Output_Event => eqo1,
+     Activity_Operation => external_event_server,
+     Activity_Server => external_event_server))
+);
+
+"""
+    return template
+
+
+if __name__ == "__main__":
+	# Generate all four models
+    independent_model = generate_rtic_independent_model()
+    offset_model = generate_rtic_offset_model()
+	ada_independent_model = generate_ada_independent_model()
+	ada_offset_model = generate_ada_offset_model()
+    
+    # Save independent model
+    independent_output = os.path.join(script_dir, 'generated_rtic_independent.txt')
+    with open(independent_output, 'w') as f:
+        f.write(independent_model)
+    print(f"Independent model saved to {independent_output}")
+    
+    # Save offset model
+    offset_output = os.path.join(script_dir, 'generated_rtic_offset.txt')
+    with open(offset_output, 'w') as f:
+        f.write(offset_model)
+    print(f"Offset model saved to {offset_output}")
+    
+	# Save Ada independent model
+	ada_independent_output = os.path.join(script_dir, '../../ada/generated_ada_independent.txt')
+	with open(ada_independent_output, 'w') as f:
+		f.write(ada_independent_model)
+	print(f"Ada independent model saved to {ada_independent_output}")
+    
+	# Save Ada offset model
+	ada_offset_output = os.path.join(script_dir, '../../ada/generated_ada_offset.txt')
+	with open(ada_offset_output, 'w') as f:
+		f.write(ada_offset_model)
+	print(f"Ada offset model saved to {ada_offset_output}")
+    
+    # Print both models
+    print("\n" + "="*80)
+    print("GENERATED RTIC INDEPENDENT MODEL")
+    print("="*80)
+    print(independent_model)
+    
+    print("\n" + "="*80)
+    print("GENERATED RTIC OFFSET MODEL")
+    print("="*80)
+    print(offset_model)
+    
+	print("\n" + "="*80)
+	print("GENERATED ADA INDEPENDENT MODEL")
+	print("="*80)
+	print(ada_independent_model)
+    
+	print("\n" + "="*80)
+	print("GENERATED ADA OFFSET MODEL")
+	print("="*80)
+	print(ada_offset_model)

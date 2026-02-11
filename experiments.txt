@@ -1,0 +1,31 @@
+1.​ Experiment I: Workload Scaling
+Objective: Determine the models' sensitivity to increasing computational load.
+Method: We increase the workloads for the regular producer, the on-call producer, and the activation log reader with the same constant
+k, with a step size of s, until k=30. The WCET values recorded for the whetstone operations of the tasks differ between the RTIC and
+Ada implementations. This is due to the maths library used for RTIC, which performs software-based operations. For a fair
+experiment, we use the same base WCET values for both models, taken as the WCET of the ada measurement, so that the load scales
+consistently.
+2.​ Experiment II: Maximum Sustainable Utilisation
+Objective: To find the maximum CPU utilisation achievable by each system before a deadline miss occurs.
+Method: We applied the process outlined in the reference study to determine the Whetstone scale factors that yield maximal CPU
+utilisation for both the Ada Ravenscar and Rust RTIC implementations. This is with original recorded WCET values.
+
+3.​ Experiment III: Overhead Efficiency Comparison
+Objective: Quantify and compare the relative efficiency of the runtime overheads in each framework.
+The computational workload was set to a minimum (consistent across implementations). We progressively decrease the period of the regular producer (which sporadically activites the other two tasks), with step s, maintaining proportional
+deadlines.
+
+IMPLEMENTATION:
+- Configured via experiment_iii_config.json
+- Run with: python src/experiment.py --experiment-iii-config experiment_iii_config.json
+- Or use: ./run_experiment_iii.sh
+- Modifies periods and deadlines proportionally in MAST models
+- Maintains minimum workload (k=1, no WCET scaling)
+- Tests how efficiently each framework handles increasing task frequency
+- See EXPERIMENT_III_README.md for detailed documentation 
+
+4.​ Experiment IV: Scheduler and Timer Scaleability
+Objective: To understand the capacity of the system timer and scheduler to handle a growing number of concurrently waiting tasks.
+Method: The number of tasks in the system was scaled by introducing dummy periodic tasks that used the monotonic timer
+(```delay_until```) to awaken and yield. The impact of the increased queue depth on the worst-case response times (WCRT) of the core
+GEE application tasks was then measured.

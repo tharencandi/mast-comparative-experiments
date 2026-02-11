@@ -1,0 +1,307 @@
+Initializing error report...
+ 18  Model (
+ 19     Model_Name  => Ravenscar_Application_Independent,
+ 20     Model_Date  => 2025-03-09);
+ 26  Processing_Resource (
+ 27  	Type 				=> Regular_Processor,
+ 28  	Name 				=> cpu,
+ 29  	Max_Interrupt_Priority		=> 255,
+ 30  	Min_Interrupt_Priority		=> 241,
+ 31  	Worst_ISR_Switch 		=> 2.39E-07,
+ 32  	System_Timer 			=> 
+ 33  	    (Type               => Ticker,
+ 34               Worst_Overhead 	=> 2.67E-07,
+ 35               Period           => 0.001000),
+ 36  	Speed_Factor 			=> 1.00);
+ 42  Scheduler (
+ 43  	Type 			=> Primary_Scheduler,
+ 44  	Name 			=> fps,
+ 45  	Host 			=> cpu,
+ 46  	Policy 			=> (
+ 47  		Type 			=> Fixed_Priority,
+ 48  		Worst_Context_Switch 	=> 4.50E-07,
+ 49  		Max_Priority 		=> 240,
+ 50  		Min_Priority 		=> 1));
+ 56  Scheduling_Server (
+ 57  	Type 				=> Regular,
+ 58  	Name 				=> regular_producer,
+ 59  	Server_Sched_Parameters 	=> (
+ 60  		Type 		=> Fixed_Priority_Policy,
+ 61  		The_Priority 	=> 7,
+ 62  		Preassigned 	=> YES),
+ 63  	Scheduler 			=> fps);
+ 65  Scheduling_Server (
+ 66  	Type 				=> Regular,
+ 67  	Name 				=> on_call_producer,
+ 68  	Server_Sched_Parameters 	=> (
+ 69  		Type 		=> Fixed_Priority_Policy,
+ 70  		The_Priority 	=> 5,
+ 71  		Preassigned 	=> YES),
+ 72  	Scheduler 			=> fps);
+ 74  Scheduling_Server (
+ 75  	Type 				=> Regular,
+ 76  	Name 				=> activation_log_reader,
+ 77  	Server_Sched_Parameters 	=> (
+ 78  		Type 		=> Fixed_Priority_Policy,
+ 79  		The_Priority 	=> 3,
+ 80  		Preassigned 	=> YES),
+ 81  	Scheduler 			=> fps);
+ 83  Scheduling_Server (
+ 84  	Type 				=> Regular,
+ 85  	Name 				=> external_event_server,
+ 86  	Server_Sched_Parameters 	=> (
+ 87  		Type 		=> Fixed_Priority_Policy,
+ 88  		The_Priority 	=> 11,
+ 89  		Preassigned 	=> YES),
+ 90  	Scheduler 			=> fps);
+ 96  Shared_Resource (
+ 97  	Type 		=> Immediate_Ceiling_Resource,
+ 98  	Name 		=> request_buffer,
+ 99  	Ceiling 	=> 9,
+ 100 	Preassigned 	=> YES);
+ 102 Shared_Resource (
+ 103 	Type 		=> Immediate_Ceiling_Resource,
+ 104 	Name 		=> activation_log,
+ 105 	Ceiling 	=> 13,
+ 106 	Preassigned 	=> YES);
+ 108 Shared_Resource (
+ 109 	Type 		=> Immediate_Ceiling_Resource,
+ 110 	Name 		=> event_queue,
+ 111 	Ceiling 	=> 241,
+ 112 	Preassigned 	=> YES);
+ 118 Operation (
+ 119 	Type 				=> Simple,
+ 120 	Name 				=> rb_deposit,
+ 121 	Worst_Case_Execution_Time 	=> 2.33E-06,
+ 122 	Shared_Resources_To_Lock 	=> (request_buffer),
+ 123 	Shared_Resources_To_Unlock 	=> (request_buffer));
+ 125 Operation (
+ 126 	Type 				=> Simple,
+ 127 	Name 				=> rb_extract,
+ 128 	Worst_Case_Execution_Time 	=> 2.69E-06,
+ 129 	Shared_Resources_To_Lock 	=> (request_buffer),
+ 130 	Shared_Resources_To_Unlock 	=> (request_buffer));
+ 132 Operation (
+ 133     Type        => Simple,
+ 134     Name        => al_read,
+ 135 	Worst_Case_Execution_Time => 4.92E-05,
+ 136     Shared_Resources_To_Lock => (activation_log),
+ 137     Shared_Resources_To_Unlock => (activation_log));
+ 139 Operation (
+ 140     Type        => Simple,
+ 141     Name        => al_write,
+ 142 	Worst_Case_Execution_Time => 3.91E-05,
+ 143     Shared_Resources_To_Lock => (activation_log),
+ 144     Shared_Resources_To_Unlock => (activation_log));
+ 146 Operation (
+ 147 	Type 				=> Enclosing,
+ 148 	Name 				=> ocp_start,
+ 149 	Worst_Case_Execution_Time 	=> 5.23E-05,
+ 150 	Composite_Operation_List 	=> (rb_deposit));
+ 153 Operation (
+ 154 	Type => Simple,
+ 155 	Name => ocp_small_whetstone,
+ 156 	Worst_Case_Execution_Time => 6.44E-03
+ 157 );
+ 160 Operation (
+ 161 	Type 				=> Simple,
+ 162 	Name 				=> rp_small_whetstone,
+ 163 	Worst_Case_Execution_Time 	=> 1.75E-02);
+ 165 Operation (
+ 166 	Type 				=> Simple,
+ 167 	Name 				=> due_activation,
+ 168 	Worst_Case_Execution_Time 	=> 2.66E-06);
+ 170 Operation (
+ 171 	Type 				=> Simple,
+ 172 	Name 				=> check_due,
+ 173 	Worst_Case_Execution_Time 	=> 2.83E-06);
+ 175 Operation (
+ 176 	Type 				=> Simple,
+ 177 	Name 				=> alr_signal,
+ 178 	Worst_Case_Execution_Time 	=> 5.53E-05);
+ 180 Operation (
+ 181 	Type => Simple,
+ 182 	Name => alr_small_whetstone,
+ 183 	Worst_Case_Execution_Time => 3.22E-03
+ 184 );
+ 186 Operation (
+ 187 	Type 				=> Simple,
+ 188 	Name 				=> put_line,
+ 189 	Worst_Case_Execution_Time 	=> 8.33E-06);
+ 191 Operation (
+ 192 	Type 				=> Composite,
+ 193 	Name 				=> rp_operation,
+ 194 	Composite_Operation_List 	=> (
+ 195 		rp_small_whetstone,
+ 196 		due_activation,
+ 197 		ocp_start,
+ 198 		check_due,
+ 199 		alr_signal,
+ 200 		put_line));
+ 202 Operation (
+ 203 	Type => Simple,
+ 204 	Name => rp_sys,
+ 205 	Worst_Case_Execution_Time => 1.56E-05
+ 206 );
+ 208 Operation (
+ 209 	Type => Simple,
+ 210 	Name => oc_sys,
+ 211 	Worst_Case_Execution_Time => 1.49E-05
+ 212 );
+ 214 Operation (
+ 215 	Type => Simple,
+ 216 	Name => alr_sys,
+ 217 	Worst_Case_Execution_Time => 1.42E-05
+ 218 );
+ 219 Operation (
+ 220 	Type => Simple,
+ 221 	Name => ees_sys,
+ 222 	Worst_Case_Execution_Time => 1.49E-05
+ 223 );
+ 226 Operation (
+ 227 	Type 				=> Simple,
+ 228 	Name 				=> delay_until,
+ 229 	Worst_Case_Execution_Time 	=> 2.18333E-06);
+ 231 Operation (
+ 232 	Type => Simple,
+ 233 	Name => alr_wait,
+ 234 	Worst_Case_Execution_Time => 1.76E-06
+ 235 );
+ 237 Operation (
+ 238 	Type => Simple,
+ 239 	Name => ext_wait,
+ 240 	Worst_Case_Execution_Time => 1.76E-06
+ 241 );
+ 243 Operation (
+ 244 	Type 				=> Composite,
+ 245 	Name 				=> ocp_operation,
+ 246 	Composite_Operation_List 	=> (
+ 247 		ocp_small_whetstone,
+ 248 		put_line));
+ 250 Operation (
+ 251 	Type 				=> Composite,
+ 252 	Name 				=> alr_operation,
+ 253 	Composite_Operation_List 	=> (
+ 254 		alr_small_whetstone,
+ 255 		al_read,
+ 256 		put_line
+ 257 	));
+ 259 Operation (
+ 260 	Type 				=> Composite,
+ 261 	Name 				=> ees_operation,
+ 262 	Composite_Operation_List 	=> (
+ 263 		al_write));
+ 265 Operation (
+ 266 	Type 				=> Composite,
+ 267 	Name 				=> regular_producer,
+ 268 	Composite_Operation_List 	=> (
+ 269 		rp_sys,
+ 270 		rp_operation,
+ 271 		delay_until));
+ 273 Operation (
+ 274 	Type 				=> Composite,
+ 275 	Name 				=> on_call_producer,
+ 276 	Composite_Operation_List 	=> (
+ 277 		rb_extract,
+ 278 		oc_sys,
+ 279 		ocp_operation));
+ 281 Operation (
+ 282 	Type 				=> Composite,
+ 283 	Name 				=> activation_log_reader,
+ 284 	Composite_Operation_List 	=> (
+ 285 		alr_wait,
+ 286 		alr_sys,
+ 287 		alr_operation));
+ 289 Operation (
+ 290 	Type 				=> Composite,
+ 291 	Name 				=> external_event_server,
+ 292 	Composite_Operation_List 	=> (
+ 293 		ext_wait,
+ 294 		ees_sys,
+ 295 		ees_operation));
+ 301 Transaction (
+ 302 	Type 		=> Regular,
+ 303 	Name 		=> rp_transaction,
+ 304 	External_Events => (
+ 305 		(Type 		=> Periodic,
+ 306 		 Name 		=> e1,
+ 307 		 Period 	=> 0.020000,
+ 308 		 Max_Jitter 	=> 0.000,
+ 309 		 Phase 		=> 0.000)),
+ 310 	Internal_Events => (
+ 311 		(Type 	=> Regular,
+ 312 		 Name 	=> rpo1,
+ 313 		 Timing_Requirements => (
+ 314 			Type 		  => Hard_Global_Deadline,
+ 315 			Deadline 	  => 0.010000,
+ 316 			Referenced_Event => e1))),
+ 317 	Event_Handlers => (
+ 318 		(Type 			=> System_Timed_Activity,
+ 319 		 Input_Event 		=> e1,
+ 320 		 Output_Event 		=> rpo1,
+ 321 		 Activity_Operation 	=> regular_producer,
+ 322 		 Activity_Server 	=> regular_producer)));
+ 324 Transaction (
+ 325 	Type 		=> Regular,
+ 326 	Name 		=> ocp_transaction,
+ 327 	External_Events => (
+ 328 		(Type 		=> Sporadic,
+ 329 		 Name 		=> ocp_activation,
+ 330 		 Min_Interarrival => 0.060000)),
+ 331 	Internal_Events => (
+ 332 		(Type 	=> Regular,
+ 333 		 Name 	=> ocpo1,
+ 334 		 Timing_Requirements => (
+ 335 			Type 		  => Hard_Global_Deadline,
+ 336 			Deadline 	  => 0.016000,
+ 337 			Referenced_Event => ocp_activation))),
+ 338 	Event_Handlers => (
+ 339 		(Type 			=> Activity,
+ 340 		 Input_Event 		=> ocp_activation,
+ 341 		 Output_Event 		=> ocpo1,
+ 342 		 Activity_Operation 	=> on_call_producer,
+ 343 		 Activity_Server 	=> on_call_producer)));
+ 345 Transaction (
+ 346 	Type 		=> Regular,
+ 347 	Name 		=> alr_transaction,
+ 348 	External_Events => (
+ 349 		(Type 		=> Sporadic,
+ 350 		 Name 		=> alr_activation,
+ 351 		 Min_Interarrival => 0.060000)),
+ 352 	Internal_Events => (
+ 353 		(Type 	=> Regular,
+ 354 		 Name 	=> alro1,
+ 355 		 Timing_Requirements => (
+ 356 			Type 		  => Hard_Global_Deadline,
+ 357 			Deadline 	  => 0.020000,
+ 358 			Referenced_Event => alr_activation))),
+ 359 	Event_Handlers => (
+ 360 		(Type 			=> Activity,
+ 361 		 Input_Event 		=> alr_activation,
+ 362 		 Output_Event 		=> alro1,
+ 363 		 Activity_Operation 	=> activation_log_reader,
+ 364 		 Activity_Server 	=> activation_log_reader)));
+ 366 Transaction (
+ 367 	Type 		=> Regular,
+ 368 	Name 		=> interrupt_transaction,
+ 369 	External_Events => (
+ 370 		(Type 		=> Sporadic,
+ 371 		 Name 		=> button_click,
+ 372 		 Avg_Interarrival => 0.000,
+ 373 		 Distribution 	=> UNIFORM,
+ 374 		 Min_Interarrival => 0.100000)),
+ 375 	Internal_Events => (
+ 376 		(Type 	=> Regular,
+ 377 		 Name 	=> eqo1,
+ 378 		 Timing_Requirements => (
+ 379 			Type 		  => Hard_Global_Deadline,
+ 380 			Deadline 	  => 0.002000,
+ 381 			Referenced_Event => button_click))),
+ 382 	Event_Handlers => (
+ 383 		(Type 			=> Activity,
+ 384 		 Input_Event 		=> button_click,
+ 385 		 Output_Event 		=> eqo1,
+ 386 		 Activity_Operation 	=> external_event_server,
+ 387 		 Activity_Server 	=> external_event_server)));
+ 388 
+

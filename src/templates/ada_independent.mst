@@ -1,0 +1,388 @@
+-- =============================================================================
+-- MAST Model for Ravenscar Independent Application
+-- =============================================================================
+-- This model represents a hard real-time application built with the Ravenscar 
+-- profile of Ada programming language, running on a real-time kernel of reduced 
+-- size and complexity. The application includes several independent tasks.
+--
+-- The system is comprised of:
+-- - A periodic process that handles orders for variable workload
+-- - Sporadic processes that handle excess load when threshold is exceeded
+-- - Interrupt handling for external push-button requests
+-- - Activation logging and monitoring capabilities
+--
+-- Independent Task Model Analysis technique is used for Fixed-Priority Scheduling (FPS)
+-- scheduling with evaluation of response times, jitters, and blocking times.
+-- =============================================================================
+
+Model (
+   Model_Name  => Ravenscar_Application_Independent,
+   Model_Date  => 2025-03-09);
+
+-- =============================================================================
+-- Processing Resources
+-- =============================================================================
+
+Processing_Resource (
+	Type 				=> Regular_Processor,
+	Name 				=> cpu,
+	Max_Interrupt_Priority		=> 255,
+	Min_Interrupt_Priority		=> 241,
+	Worst_ISR_Switch 		=> {pr['worst_isr_switch']},
+	System_Timer 			=> 
+	    (Type               => Ticker,
+             Worst_Overhead 	=> {pr['system_timer_worst_overhead']},
+             Period           => 0.001000),
+	Speed_Factor 			=> 1.00);
+
+-- =============================================================================
+-- Scheduler Configuration
+-- =============================================================================
+
+Scheduler (
+	Type 			=> Primary_Scheduler,
+	Name 			=> fps,
+	Host 			=> cpu,
+	Policy 			=> (
+		Type 			=> Fixed_Priority,
+		Worst_Context_Switch 	=> {pr['worst_context_switch']},
+		Max_Priority 		=> 240,
+		Min_Priority 		=> 1));
+
+-- =============================================================================
+-- Scheduling Servers (Tasks)
+-- =============================================================================
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> regular_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 7,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> on_call_producer,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 5,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> activation_log_reader,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 3,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+Scheduling_Server (
+	Type 				=> Regular,
+	Name 				=> external_event_server,
+	Server_Sched_Parameters 	=> (
+		Type 		=> Fixed_Priority_Policy,
+		The_Priority 	=> 11,
+		Preassigned 	=> YES),
+	Scheduler 			=> fps);
+
+-- =============================================================================
+-- Shared Resources (Protected Objects)
+-- =============================================================================
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> request_buffer,
+	Ceiling 	=> 9,
+	Preassigned 	=> YES);
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> activation_log,
+	Ceiling 	=> 13,
+	Preassigned 	=> YES);
+
+Shared_Resource (
+	Type 		=> Immediate_Ceiling_Resource,
+	Name 		=> event_queue,
+	Ceiling 	=> 241,
+	Preassigned 	=> YES);
+
+-- =============================================================================
+-- Operations
+-- =============================================================================
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rb_deposit,
+	Worst_Case_Execution_Time 	=> {ops['rb_deposit_internal']},
+	Shared_Resources_To_Lock 	=> (request_buffer),
+	Shared_Resources_To_Unlock 	=> (request_buffer));
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rb_extract,
+	Worst_Case_Execution_Time 	=> {ops['rb_extract_internal']},
+	Shared_Resources_To_Lock 	=> (request_buffer),
+	Shared_Resources_To_Unlock 	=> (request_buffer));
+
+Operation (
+    Type        => Simple,
+    Name        => al_read,
+	Worst_Case_Execution_Time => {ops['alr_read']},
+    Shared_Resources_To_Lock => (activation_log),
+    Shared_Resources_To_Unlock => (activation_log));
+
+Operation (
+    Type        => Simple,
+    Name        => al_write,
+	Worst_Case_Execution_Time => {ops['eesp_al_write']},
+    Shared_Resources_To_Lock => (activation_log),
+    Shared_Resources_To_Unlock => (activation_log));
+
+Operation (
+	Type 				=> Enclosing,
+	Name 				=> ocp_start,
+	Worst_Case_Execution_Time 	=> {ops['ocp_start']},
+	Composite_Operation_List 	=> (rb_deposit));
+
+
+Operation (
+	Type => Simple,
+	Name => ocp_small_whetstone,
+	Worst_Case_Execution_Time => {ops['ocp_small_whetstone']}
+);
+
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> rp_small_whetstone,
+	Worst_Case_Execution_Time 	=> {ops['rp_small_whetstone']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> due_activation,
+	Worst_Case_Execution_Time 	=> {ops['due_activation']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> check_due,
+	Worst_Case_Execution_Time 	=> {ops['check_due']});
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> alr_signal,
+	Worst_Case_Execution_Time 	=> {ops['alr_signal']});
+
+Operation (
+	Type => Simple,
+	Name => alr_small_whetstone,
+	Worst_Case_Execution_Time => {ops['alr_small_whetstone']}
+);
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> put_line,
+	Worst_Case_Execution_Time 	=> {ops['put_line']});
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> rp_operation,
+	Composite_Operation_List 	=> (
+		rp_small_whetstone,
+		due_activation,
+		ocp_start,
+		check_due,
+		alr_signal,
+		put_line));
+
+Operation (
+	Type => Simple,
+	Name => rp_sys,
+	Worst_Case_Execution_Time => {ops['reg_sys']}
+);
+
+Operation (
+	Type => Simple,
+	Name => oc_sys,
+	Worst_Case_Execution_Time => {ops['ocp_sys']}
+);
+
+Operation (
+	Type => Simple,
+	Name => alr_sys,
+	Worst_Case_Execution_Time => {ops['alr_sys']}
+);
+Operation (
+	Type => Simple,
+	Name => ees_sys,
+	Worst_Case_Execution_Time => {ops['ext_sys']}
+);
+
+
+Operation (
+	Type 				=> Simple,
+	Name 				=> delay_until,
+	Worst_Case_Execution_Time 	=> {ops['delay_until']});
+
+Operation (
+	Type => Simple,
+	Name => alr_wait,
+	Worst_Case_Execution_Time => {ops['ext_wait_int']}
+);
+
+Operation (
+	Type => Simple,
+	Name => ext_wait,
+	Worst_Case_Execution_Time => {ops['ext_wait_int']}
+);
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> ocp_operation,
+	Composite_Operation_List 	=> (
+		ocp_small_whetstone,
+		put_line));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> alr_operation,
+	Composite_Operation_List 	=> (
+		alr_small_whetstone,
+		al_read,
+		put_line
+	));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> ees_operation,
+	Composite_Operation_List 	=> (
+		al_write));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> regular_producer,
+	Composite_Operation_List 	=> (
+		rp_sys,
+		rp_operation,
+		delay_until));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> on_call_producer,
+	Composite_Operation_List 	=> (
+		rb_extract,
+		oc_sys,
+		ocp_operation));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> activation_log_reader,
+	Composite_Operation_List 	=> (
+		alr_wait,
+		alr_sys,
+		alr_operation));
+
+Operation (
+	Type 				=> Composite,
+	Name 				=> external_event_server,
+	Composite_Operation_List 	=> (
+		ext_wait,
+		ees_sys,
+		ees_operation));
+
+-- =============================================================================
+-- Transactions
+-- =============================================================================
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> rp_transaction,
+	External_Events => (
+		(Type 		=> Periodic,
+		 Name 		=> e1,
+		 Period 	=> 1.000,
+		 Max_Jitter 	=> 0.000,
+		 Phase 		=> 0.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> rpo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.500000,
+			Referenced_Event => e1))),
+	Event_Handlers => (
+		(Type 			=> System_Timed_Activity,
+		 Input_Event 		=> e1,
+		 Output_Event 		=> rpo1,
+		 Activity_Operation 	=> regular_producer,
+		 Activity_Server 	=> regular_producer)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> ocp_transaction,
+	External_Events => (
+		(Type 		=> Sporadic,
+		 Name 		=> ocp_activation,
+		 Min_Interarrival => 3.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> ocpo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.800000,
+			Referenced_Event => ocp_activation))),
+	Event_Handlers => (
+		(Type 			=> Activity,
+		 Input_Event 		=> ocp_activation,
+		 Output_Event 		=> ocpo1,
+		 Activity_Operation 	=> on_call_producer,
+		 Activity_Server 	=> on_call_producer)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> alr_transaction,
+	External_Events => (
+		(Type 		=> Sporadic,
+		 Name 		=> alr_activation,
+		 Min_Interarrival => 3.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> alro1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 1.000000,
+			Referenced_Event => alr_activation))),
+	Event_Handlers => (
+		(Type 			=> Activity,
+		 Input_Event 		=> alr_activation,
+		 Output_Event 		=> alro1,
+		 Activity_Operation 	=> activation_log_reader,
+		 Activity_Server 	=> activation_log_reader)));
+
+Transaction (
+	Type 		=> Regular,
+	Name 		=> interrupt_transaction,
+	External_Events => (
+		(Type 		=> Sporadic,
+		 Name 		=> button_click,
+		 Avg_Interarrival => 0.000,
+		 Distribution 	=> UNIFORM,
+		 Min_Interarrival => 5.000)),
+	Internal_Events => (
+		(Type 	=> Regular,
+		 Name 	=> eqo1,
+		 Timing_Requirements => (
+			Type 		  => Hard_Global_Deadline,
+			Deadline 	  => 0.100000,
+			Referenced_Event => button_click))),
+	Event_Handlers => (
+		(Type 			=> Activity,
+		 Input_Event 		=> button_click,
+		 Output_Event 		=> eqo1,
+		 Activity_Operation 	=> external_event_server,
+		 Activity_Server 	=> external_event_server)));
+
