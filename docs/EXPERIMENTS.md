@@ -25,6 +25,9 @@ Outputs:
 - Analysis: `out/experiments/baseline/<model>/base_analysis.txt`
 - Report: `out/experiments/baseline/reports/baseline_results.xlsx`
 
+Reports include:
+- `metadata` sheet (config/flags, git commit when available)
+
 ## Experiment I: Workload scaling
 
 **Goal:** sensitivity to increasing computational load.
@@ -48,6 +51,12 @@ Outputs:
 - Report: `out/experiments/exp_i/<variant>/reports/experiment_i_results.xlsx`
 - Graphs: `out/experiments/exp_i/<variant>/reports/graphs/`
 
+Reports include:
+- `metadata` sheet
+- `failure_summary` sheet (first failing sweep point + critical transaction/event)
+- `comparison_summary` sheet (RTIC vs Ada thresholds)
+- `compare_independent` / `compare_offset` sheets (paired tables + deltas)
+
 ## Experiment II: Maximum sustainable utilisation
 
 **Goal:** maximum CPU utilisation before a deadline miss.
@@ -60,6 +69,10 @@ Run:
 Outputs:
 - Analysis: `out/experiments/exp_ii/<model>/<round>_analysis.txt`
 - Report: `out/experiments/exp_ii/reports/<output-from-config>.xlsx`
+
+Reports include:
+- `metadata` sheet
+- `experiment_ii_summary` sheet
 
 ## Experiment III: Overhead efficiency comparison
 
@@ -79,6 +92,12 @@ Outputs:
 - Analysis: `out/experiments/exp_iii/<variant>/<model>/p*_analysis.txt`
 - Report: `out/experiments/exp_iii/<variant>/reports/<output-from-config>.xlsx`
 - Graphs: `out/experiments/exp_iii/<variant>/reports/graphs/`
+
+Reports include:
+- `metadata` sheet
+- `failure_summary` sheet
+- `comparison_summary` sheet
+- `compare_independent` / `compare_offset` sheets
 
 Where `<variant>` is:
 - `workload_same_wcet` (default)

@@ -7,6 +7,7 @@ from pathlib import Path
 from .logging_utils import setup_logging
 from .mast_analysis import run_mast_analysis_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
+from .metadata import collect_git_commit, collect_mast_version, write_run_metadata
 
 from generate_mast_models import (
     load_wcet_values,
@@ -44,6 +45,19 @@ def run_experiment_ii(config_path: str | Path) -> int:
     models_dir.mkdir(exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     models_root.mkdir(parents=True, exist_ok=True)
+
+    write_run_metadata(
+        out_dir,
+        {
+            "experiment": "ii",
+            "config_path": str(config_path),
+            "rtic_profile": rtic_profile,
+            "models_root": str(models_root),
+            "out_dir": str(out_dir),
+            "git_commit": collect_git_commit(project_dir),
+            "mast_version": collect_mast_version(),
+        },
+    )
 
     print("=" * 80)
     print("EXPERIMENT II: MAXIMUM SUSTAINABLE UTILISATION")

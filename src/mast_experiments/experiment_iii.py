@@ -8,6 +8,7 @@ from .logging_utils import setup_logging
 from .mast_analysis import run_mast_analysis_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
 from .graphs import generate_graphs_experiment_iii
+from .metadata import collect_git_commit, collect_mast_version, write_run_metadata
 
 from generate_mast_models import load_wcet_values, generate_and_save_models, apply_same_whetstone_wcet
 
@@ -45,6 +46,21 @@ def run_experiment_iii(config_path: str | Path, *, use_same_whetstone_wcet: bool
     models_dir.mkdir(exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     models_root.mkdir(parents=True, exist_ok=True)
+
+    write_run_metadata(
+        out_dir,
+        {
+            "experiment": "iii",
+            "variant": variant,
+            "use_same_whetstone_wcet": bool(use_same_whetstone_wcet),
+            "config_path": str(config_path),
+            "models": models,
+            "models_root": str(models_root),
+            "out_dir": str(out_dir),
+            "git_commit": collect_git_commit(project_dir),
+            "mast_version": collect_mast_version(),
+        },
+    )
 
     print("=" * 80)
     print("EXPERIMENT III: OVERHEAD EFFICIENCY COMPARISON")

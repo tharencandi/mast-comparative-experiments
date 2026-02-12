@@ -7,6 +7,7 @@ from .logging_utils import setup_logging
 from .mast_analysis import run_mast_analysis_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
 from .graphs import generate_graphs
+from .metadata import collect_git_commit, collect_mast_version, write_run_metadata
 
 from generate_mast_models import (
     load_wcet_values,
@@ -40,6 +41,22 @@ def run_experiment(
     models_dir.mkdir(exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     models_root.mkdir(parents=True, exist_ok=True)
+
+    write_run_metadata(
+        out_dir,
+        {
+            "experiment": "i",
+            "variant": variant,
+            "use_same_whetstone_wcet": bool(use_same_whetstone_wcet),
+            "max_k": max_k,
+            "step": step,
+            "models": models,
+            "models_root": str(models_root),
+            "out_dir": str(out_dir),
+            "git_commit": collect_git_commit(project_dir),
+            "mast_version": collect_mast_version(),
+        },
+    )
 
     print("=" * 80)
     print("MAST WCET SCALING EXPERIMENT (I)")

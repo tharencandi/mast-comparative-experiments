@@ -22,6 +22,132 @@ def _require_columns(header_map: dict[str, int], required: list[str], *, sheet: 
     return True
 
 
+def _find_slack_columns(ws) -> list[int]:
+    header = [cell.value for cell in ws[1]]
+    indices: list[int] = []
+    for i, v in enumerate(header):
+        if isinstance(v, str) and v.endswith('_slack_%'):
+            indices.append(i)
+    return indices
+
+
+def _first_failure_from_sheet(ws, *, sweep_col: str) -> float | None:
+    """Return the first sweep value where any slack column < 0 (transaction slack columns)."""
+    header_map = _header_index(ws)
+    if sweep_col not in header_map:
+        return None
+    sweep_idx = header_map[sweep_col]
+    slack_cols = _find_slack_columns(ws)
+    if not slack_cols:
+        return None
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        sweep = to_float(row[sweep_idx])
+        if sweep is None:
+            continue
+        slacks: list[float] = []
+        for idx in slack_cols:
+            v = to_float(row[idx])
+            if v is not None:
+                slacks.append(v)
+        if slacks and min(slacks) < 0:
+            return sweep
+    return None
+
+
+def _series(ws, *, x_col: str, y_col: str):
+    header_map = _header_index(ws)
+    if x_col not in header_map or y_col not in header_map:
+        return [], []
+    xi = header_map[x_col]
+    yi = header_map[y_col]
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        x = to_float(row[xi])
+        y = to_float(row[yi])
+        if x is None or y is None:
+            continue
+        xs.append(float(x))
+        ys.append(float(y))
+    return xs, ys
+
+
+def _min_slack_series(ws, *, x_col: str) -> tuple[list[float], list[float]]:
+    """Return (x, min_transaction_slack) where min slack is computed from *_slack_% columns."""
+    header_map = _header_index(ws)
+    if x_col not in header_map:
+        return [], []
+    xi = header_map[x_col]
+    slack_cols = _find_slack_columns(ws)
+    if not slack_cols:
+        return [], []
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    xs: list[float] = []
+    mins: list[float] = []
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        x = to_float(row[xi])
+        if x is None:
+            continue
+        slacks: list[float] = []
+        for idx in slack_cols:
+            v = to_float(row[idx])
+            if v is not None:
+                slacks.append(v)
+        if not slacks:
+            continue
+        xs.append(float(x))
+        mins.append(min(slacks))
+    return xs, mins
+
+
+def _align_by_x(xs_a, ys_a, xs_b, ys_b, *, round_to: int = 6):
+    a = {round(x, round_to): y for x, y in zip(xs_a, ys_a)}
+    b = {round(x, round_to): y for x, y in zip(xs_b, ys_b)}
+    keys = sorted(set(a.keys()) & set(b.keys()))
+    return [k for k in keys], [a[k] for k in keys], [b[k] for k in keys]
+
+
 def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
     """Generate comprehensive graphs for Experiment I output."""
     if not excel_file.exists():
@@ -364,6 +490,311 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
 
     wb.close()
 
+    # Comparison-focused graphs (RTIC vs Ada)
+    generate_comparative_graphs_experiment_i(excel_file, out_dir)
+
+
+def generate_comparative_graphs_experiment_i(excel_file: Path, out_dir: Path) -> None:
+    """Extra comparison-focused graphs for Experiment I (RTIC vs Ada)."""
+    if not excel_file.exists():
+        return
+
+    try:
+        from openpyxl import load_workbook  # type: ignore
+    except ImportError:
+        return
+    try:
+        from matplotlib import pyplot as plt  # type: ignore
+    except ImportError:
+        return
+
+    graphs_dir = out_dir / 'reports' / 'graphs'
+    graphs_dir.mkdir(parents=True, exist_ok=True)
+
+    wb = load_workbook(excel_file)
+
+    pairs = [
+        ('independent', 'rtic_independent', 'ada_independent'),
+        ('offset', 'rtic_offset', 'ada_offset'),
+    ]
+
+    # 1) Threshold bar chart (first failing k)
+    labels = []
+    rtic_vals = []
+    ada_vals = []
+    for kind, rtic_sheet, ada_sheet in pairs:
+        if rtic_sheet not in wb.sheetnames or ada_sheet not in wb.sheetnames:
+            continue
+        rtic_k = _first_failure_from_sheet(wb[rtic_sheet], sweep_col='k_factor')
+        ada_k = _first_failure_from_sheet(wb[ada_sheet], sweep_col='k_factor')
+        labels.append(kind)
+        rtic_vals.append(rtic_k)
+        ada_vals.append(ada_k)
+
+    if labels:
+        x = list(range(len(labels)))
+        width = 0.35
+        plt.figure(figsize=(10, 5))
+        plt.bar([i - width/2 for i in x], [v if v is not None else 0 for v in rtic_vals], width, label='RTIC')
+        plt.bar([i + width/2 for i in x], [v if v is not None else 0 for v in ada_vals], width, label='Ada')
+        plt.xticks(x, labels)
+        plt.ylabel('First failing k (any slack < 0)')
+        plt.title('Experiment I: Failure threshold (lower is worse)')
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(graphs_dir / 'experiment_i_failure_threshold.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+    # 2) Delta system slack vs k
+    for kind, rtic_sheet, ada_sheet in pairs:
+        if rtic_sheet not in wb.sheetnames or ada_sheet not in wb.sheetnames:
+            continue
+        xs_r, ys_r = _series(wb[rtic_sheet], x_col='k_factor', y_col='system_slack_%')
+        xs_a, ys_a = _series(wb[ada_sheet], x_col='k_factor', y_col='system_slack_%')
+        ks, rtic_y, ada_y = _align_by_x(xs_r, ys_r, xs_a, ys_a)
+        if not ks:
+            continue
+        delta = [r - a for r, a in zip(rtic_y, ada_y)]
+        plt.figure(figsize=(10, 5))
+        plt.plot(ks, delta, marker='o')
+        plt.axhline(y=0, color='black', linewidth=1)
+        plt.xlabel('k')
+        plt.ylabel('Δ system slack (RTIC − Ada) [%]')
+        plt.title(f'Experiment I: Δ system slack vs k ({kind})')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(graphs_dir / f'experiment_i_delta_system_slack_{kind}.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+        # 3) Parity plot (system slack)
+        plt.figure(figsize=(6, 6))
+        plt.scatter(ada_y, rtic_y, c=ks, cmap='viridis', s=30)
+        mn = min(min(ada_y), min(rtic_y))
+        mx = max(max(ada_y), max(rtic_y))
+        plt.plot([mn, mx], [mn, mx], 'k--', linewidth=1)
+        plt.xlabel('Ada system slack [%]')
+        plt.ylabel('RTIC system slack [%]')
+        plt.title(f'Experiment I: Parity (system slack) ({kind})')
+        plt.colorbar(label='k')
+        plt.tight_layout()
+        plt.savefig(graphs_dir / f'experiment_i_parity_system_slack_{kind}.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+        # 4) Delta CPU utilization vs k
+        xs_r_u, ys_r_u = _series(wb[rtic_sheet], x_col='k_factor', y_col='cpu_utilization_%')
+        xs_a_u, ys_a_u = _series(wb[ada_sheet], x_col='k_factor', y_col='cpu_utilization_%')
+        ks_u, rtic_u, ada_u = _align_by_x(xs_r_u, ys_r_u, xs_a_u, ys_a_u)
+        if ks_u:
+            delta_u = [r - a for r, a in zip(rtic_u, ada_u)]
+            plt.figure(figsize=(10, 5))
+            plt.plot(ks_u, delta_u, marker='o')
+            plt.axhline(y=0, color='black', linewidth=1)
+            plt.xlabel('k')
+            plt.ylabel('Δ CPU util (RTIC − Ada) [%]')
+            plt.title(f'Experiment I: Δ CPU utilization vs k ({kind})')
+            plt.grid(True, alpha=0.3)
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_i_delta_cpu_util_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+            plt.figure(figsize=(6, 6))
+            plt.scatter(ada_u, rtic_u, c=ks_u, cmap='viridis', s=30)
+            mn = min(min(ada_u), min(rtic_u))
+            mx = max(max(ada_u), max(rtic_u))
+            plt.plot([mn, mx], [mn, mx], 'k--', linewidth=1)
+            plt.xlabel('Ada CPU utilization [%]')
+            plt.ylabel('RTIC CPU utilization [%]')
+            plt.title(f'Experiment I: Parity (CPU util) ({kind})')
+            plt.colorbar(label='k')
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_i_parity_cpu_util_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+        # 5) Delta min-transaction slack vs k
+        xs_r_m, ys_r_m = _min_slack_series(wb[rtic_sheet], x_col='k_factor')
+        xs_a_m, ys_a_m = _min_slack_series(wb[ada_sheet], x_col='k_factor')
+        ks_m, rtic_m, ada_m = _align_by_x(xs_r_m, ys_r_m, xs_a_m, ys_a_m)
+        if ks_m:
+            delta_m = [r - a for r, a in zip(rtic_m, ada_m)]
+            plt.figure(figsize=(10, 5))
+            plt.plot(ks_m, delta_m, marker='o')
+            plt.axhline(y=0, color='black', linewidth=1)
+            plt.xlabel('k')
+            plt.ylabel('Δ min transaction slack (RTIC − Ada) [%]')
+            plt.title(f'Experiment I: Δ min-transaction slack vs k ({kind})')
+            plt.grid(True, alpha=0.3)
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_i_delta_min_slack_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+            plt.figure(figsize=(6, 6))
+            plt.scatter(ada_m, rtic_m, c=ks_m, cmap='viridis', s=30)
+            mn = min(min(ada_m), min(rtic_m))
+            mx = max(max(ada_m), max(rtic_m))
+            plt.plot([mn, mx], [mn, mx], 'k--', linewidth=1)
+            plt.xlabel('Ada min transaction slack [%]')
+            plt.ylabel('RTIC min transaction slack [%]')
+            plt.title(f'Experiment I: Parity (min slack) ({kind})')
+            plt.colorbar(label='k')
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_i_parity_min_slack_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+    wb.close()
+
+
+def generate_comparative_graphs_experiment_iii(excel_file: Path, out_dir: Path) -> None:
+    """Extra comparison-focused graphs for Experiment III (RTIC vs Ada)."""
+    if not excel_file.exists():
+        return
+    try:
+        from openpyxl import load_workbook  # type: ignore
+    except ImportError:
+        return
+    try:
+        from matplotlib import pyplot as plt  # type: ignore
+    except ImportError:
+        return
+
+    graphs_dir = out_dir / 'reports' / 'graphs'
+    graphs_dir.mkdir(parents=True, exist_ok=True)
+
+    wb = load_workbook(excel_file)
+    pairs = [
+        ('independent', 'rtic_independent', 'ada_independent'),
+        ('offset', 'rtic_offset', 'ada_offset'),
+    ]
+
+    # Threshold bar: minimum safe period (first failing period)
+    labels = []
+    rtic_vals = []
+    ada_vals = []
+    for kind, rtic_sheet, ada_sheet in pairs:
+        if rtic_sheet not in wb.sheetnames or ada_sheet not in wb.sheetnames:
+            continue
+        rtic_fail = _first_failure_from_sheet(wb[rtic_sheet], sweep_col='period_s')
+        ada_fail = _first_failure_from_sheet(wb[ada_sheet], sweep_col='period_s')
+        labels.append(kind)
+        rtic_vals.append(rtic_fail)
+        ada_vals.append(ada_fail)
+
+    if labels:
+        x = list(range(len(labels)))
+        width = 0.35
+        plt.figure(figsize=(10, 5))
+        plt.bar([i - width/2 for i in x], [v if v is not None else 0 for v in rtic_vals], width, label='RTIC')
+        plt.bar([i + width/2 for i in x], [v if v is not None else 0 for v in ada_vals], width, label='Ada')
+        plt.xticks(x, labels)
+        plt.ylabel('First failing period (any slack < 0) [s]')
+        plt.title('Experiment III: Failure threshold (lower is better)')
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(graphs_dir / 'experiment_iii_failure_threshold.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+    # Delta system slack vs frequency (1/period)
+    for kind, rtic_sheet, ada_sheet in pairs:
+        if rtic_sheet not in wb.sheetnames or ada_sheet not in wb.sheetnames:
+            continue
+        xs_r, ys_r = _series(wb[rtic_sheet], x_col='period_s', y_col='system_slack_%')
+        xs_a, ys_a = _series(wb[ada_sheet], x_col='period_s', y_col='system_slack_%')
+        ps, rtic_y, ada_y = _align_by_x(xs_r, ys_r, xs_a, ys_a)
+        if not ps:
+            continue
+        freq = [1.0 / p for p in ps if p != 0]
+        delta = [r - a for r, a in zip(rtic_y, ada_y)]
+
+        plt.figure(figsize=(10, 5))
+        plt.plot(freq, delta, marker='o')
+        plt.axhline(y=0, color='black', linewidth=1)
+        plt.xscale('log')
+        plt.xlabel('Frequency [Hz]')
+        plt.ylabel('Δ system slack (RTIC − Ada) [%]')
+        plt.title(f'Experiment III: Δ system slack vs frequency ({kind})')
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(graphs_dir / f'experiment_iii_delta_system_slack_{kind}.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+        plt.figure(figsize=(6, 6))
+        plt.scatter(ada_y, rtic_y, c=freq, cmap='viridis', s=30)
+        mn = min(min(ada_y), min(rtic_y))
+        mx = max(max(ada_y), max(rtic_y))
+        plt.plot([mn, mx], [mn, mx], 'k--', linewidth=1)
+        plt.xlabel('Ada system slack [%]')
+        plt.ylabel('RTIC system slack [%]')
+        plt.title(f'Experiment III: Parity (system slack) ({kind})')
+        plt.colorbar(label='Frequency [Hz]')
+        plt.tight_layout()
+        plt.savefig(graphs_dir / f'experiment_iii_parity_system_slack_{kind}.png', dpi=300, bbox_inches='tight')
+        plt.close()
+
+        # 4) Delta CPU utilization vs frequency
+        xs_r_u, ys_r_u = _series(wb[rtic_sheet], x_col='period_s', y_col='cpu_utilization_%')
+        xs_a_u, ys_a_u = _series(wb[ada_sheet], x_col='period_s', y_col='cpu_utilization_%')
+        ps_u, rtic_u, ada_u = _align_by_x(xs_r_u, ys_r_u, xs_a_u, ys_a_u)
+        if ps_u:
+            freq_u = [1.0 / p for p in ps_u if p != 0]
+            delta_u = [r - a for r, a in zip(rtic_u, ada_u)]
+            plt.figure(figsize=(10, 5))
+            plt.plot(freq_u, delta_u, marker='o')
+            plt.axhline(y=0, color='black', linewidth=1)
+            plt.xscale('log')
+            plt.xlabel('Frequency [Hz]')
+            plt.ylabel('Δ CPU util (RTIC − Ada) [%]')
+            plt.title(f'Experiment III: Δ CPU utilization vs frequency ({kind})')
+            plt.grid(True, alpha=0.3)
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_iii_delta_cpu_util_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+            plt.figure(figsize=(6, 6))
+            plt.scatter(ada_u, rtic_u, c=freq_u, cmap='viridis', s=30)
+            mn = min(min(ada_u), min(rtic_u))
+            mx = max(max(ada_u), max(rtic_u))
+            plt.plot([mn, mx], [mn, mx], 'k--', linewidth=1)
+            plt.xlabel('Ada CPU utilization [%]')
+            plt.ylabel('RTIC CPU utilization [%]')
+            plt.title(f'Experiment III: Parity (CPU util) ({kind})')
+            plt.colorbar(label='Frequency [Hz]')
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_iii_parity_cpu_util_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+        # 5) Delta min-transaction slack vs frequency
+        xs_r_m, ys_r_m = _min_slack_series(wb[rtic_sheet], x_col='period_s')
+        xs_a_m, ys_a_m = _min_slack_series(wb[ada_sheet], x_col='period_s')
+        ps_m, rtic_m, ada_m = _align_by_x(xs_r_m, ys_r_m, xs_a_m, ys_a_m)
+        if ps_m:
+            freq_m = [1.0 / p for p in ps_m if p != 0]
+            delta_m = [r - a for r, a in zip(rtic_m, ada_m)]
+            plt.figure(figsize=(10, 5))
+            plt.plot(freq_m, delta_m, marker='o')
+            plt.axhline(y=0, color='black', linewidth=1)
+            plt.xscale('log')
+            plt.xlabel('Frequency [Hz]')
+            plt.ylabel('Δ min transaction slack (RTIC − Ada) [%]')
+            plt.title(f'Experiment III: Δ min-transaction slack vs frequency ({kind})')
+            plt.grid(True, alpha=0.3)
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_iii_delta_min_slack_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+            plt.figure(figsize=(6, 6))
+            plt.scatter(ada_m, rtic_m, c=freq_m, cmap='viridis', s=30)
+            mn = min(min(ada_m), min(rtic_m))
+            mx = max(max(ada_m), max(rtic_m))
+            plt.plot([mn, mx], [mn, mx], 'k--', linewidth=1)
+            plt.xlabel('Ada min transaction slack [%]')
+            plt.ylabel('RTIC min transaction slack [%]')
+            plt.title(f'Experiment III: Parity (min slack) ({kind})')
+            plt.colorbar(label='Frequency [Hz]')
+            plt.tight_layout()
+            plt.savefig(graphs_dir / f'experiment_iii_parity_min_slack_{kind}.png', dpi=300, bbox_inches='tight')
+            plt.close()
+
+    wb.close()
+
 
 def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list[str]) -> None:
     """Generate specialized graphs for Experiment III."""
@@ -651,3 +1082,6 @@ def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list
 
     wb.close()
     print(f"\n✓ All Experiment III graphs saved to: {graphs_dir}")
+
+    # Comparison-focused graphs (RTIC vs Ada)
+    generate_comparative_graphs_experiment_iii(excel_file, out_dir)
