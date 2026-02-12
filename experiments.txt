@@ -17,12 +17,12 @@ deadlines.
 
 IMPLEMENTATION:
 - Configured via experiment_iii_config.json
-- Run with: python src/experiment.py --experiment-iii-config experiment_iii_config.json
+- Run with: python3 src/experiment.py --experiment-iii-config experiment_iii_config.json
 - Or use: ./run_experiment_iii.sh
 - Modifies periods and deadlines proportionally in MAST models
 - Maintains minimum workload (k=1, no WCET scaling)
 - Tests how efficiently each framework handles increasing task frequency
-- See EXPERIMENT_III_README.md for detailed documentation 
+- See docs/EXPERIMENT_III.md for details
 
 4.​ Experiment IV: Scheduler and Timer Scaleability
 Objective: To understand the capacity of the system timer and scheduler to handle a growing number of concurrently waiting tasks.
