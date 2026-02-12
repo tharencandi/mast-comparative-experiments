@@ -5,6 +5,9 @@ k, with a step size of s, until k=30. The WCET values recorded for the whetstone
 Ada implementations. This is due to the maths library used for RTIC, which performs software-based operations. For a fair
 experiment, we use the same base WCET values for both models, taken as the WCET of the ada measurement, so that the load scales
 consistently.
+
+NOTE (implementation): experiments default to forcing RTIC workload WCETs to match Ada whetstone WCETs.
+This can be toggled via the CLI flag: --use-same-whetstone-wcet / --no-use-same-whetstone-wcet.
 2.​ Experiment II: Maximum Sustainable Utilisation
 Objective: To find the maximum CPU utilisation achievable by each system before a deadline miss occurs.
 Method: We applied the process outlined in the reference study to determine the Whetstone scale factors that yield maximal CPU
@@ -14,6 +17,9 @@ utilisation for both the Ada Ravenscar and Rust RTIC implementations. This is wi
 Objective: Quantify and compare the relative efficiency of the runtime overheads in each framework.
 The computational workload was set to a minimum (consistent across implementations). We progressively decrease the period of the regular producer (which sporadically activites the other two tasks), with step s, maintaining proportional
 deadlines.
+
+NOTE (implementation): also uses the same Ada-based Whetstone WCET for RTIC workload operations by default,
+so differences in math libraries do not confound the overhead comparison.
 
 IMPLEMENTATION:
 - Configured via experiment_iii_config.json

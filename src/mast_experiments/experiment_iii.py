@@ -9,10 +9,10 @@ from .mast_analysis import run_offset_based_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
 from .graphs import generate_graphs_experiment_iii
 
-from generate_mast_models import load_wcet_values, generate_and_save_models
+from generate_mast_models import load_wcet_values, generate_and_save_models, apply_same_whetstone_wcet
 
 
-def run_experiment_iii(config_path: str | Path) -> int:
+def run_experiment_iii(config_path: str | Path, *, use_same_whetstone_wcet: bool | None = None) -> int:
     """Experiment III: Overhead Efficiency Comparison."""
     config_path = Path(config_path)
     if not config_path.exists():
@@ -21,6 +21,10 @@ def run_experiment_iii(config_path: str | Path) -> int:
 
     with open(config_path, 'r') as f:
         config = json.load(f)
+
+    # Default policy for overhead-focused experiments: keep workload identical across frameworks.
+    if use_same_whetstone_wcet is None:
+        use_same_whetstone_wcet = bool(config.get('use_same_whetstone_wcet', True))
 
     initial_period = config.get('initial_period', 1.0)
     final_period = config.get('final_period', 0.01)
@@ -33,10 +37,12 @@ def run_experiment_iii(config_path: str | Path) -> int:
 
     project_dir = script_dir.parent
     models_dir = project_dir / 'models'
-    out_dir = project_dir / 'out'
+
+    variant = 'workload_same_wcet' if use_same_whetstone_wcet else 'workload_native_wcet'
+    out_dir = project_dir / 'out' / 'experiments' / 'exp_iii' / variant
 
     models_dir.mkdir(exist_ok=True)
-    out_dir.mkdir(exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
     print("EXPERIMENT III: OVERHEAD EFFICIENCY COMPARISON")
@@ -60,6 +66,8 @@ def run_experiment_iii(config_path: str | Path) -> int:
     current_count = 0
 
     base_wcet = load_wcet_values(script_dir)
+    if use_same_whetstone_wcet:
+        base_wcet = apply_same_whetstone_wcet(base_wcet, source_profile='ada')
 
     for period in period_values:
         period_scale_factor = float(period) / float(initial_period)
@@ -116,6 +124,7 @@ def run_experiment_iii(config_path: str | Path) -> int:
     excel_cmd = [
         sys.executable,
         str(script_dir / 'generate_csv.py'),
+        '--out-dir', str(out_dir),
         '--experiment',
         '--experiment-type', 'iii',
         '--output', output_name,

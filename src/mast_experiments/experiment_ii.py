@@ -38,10 +38,10 @@ def run_experiment_ii(config_path: str | Path) -> int:
 
     project_dir = script_dir.parent
     models_dir = project_dir / 'models'
-    out_dir = project_dir / 'out'
+    out_dir = project_dir / 'out' / 'experiments' / 'exp_ii'
 
     models_dir.mkdir(exist_ok=True)
-    out_dir.mkdir(exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
     print("EXPERIMENT II: MAXIMUM SUSTAINABLE UTILISATION")
@@ -114,6 +114,7 @@ def run_experiment_ii(config_path: str | Path) -> int:
     excel_cmd = [
         sys.executable,
         str(script_dir / 'generate_csv.py'),
+        '--out-dir', str(out_dir),
         '--experiment',
         '--experiment-type', 'ii',
         '--output', output_name,

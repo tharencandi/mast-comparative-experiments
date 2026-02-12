@@ -180,6 +180,57 @@ def scale_wcet_data_with_workload_factors(wcet_data, workload_scales, frameworks
     return scaled_data
 
 
+def apply_same_whetstone_wcet(
+        wcet_data,
+        *,
+        source_profile: str = 'ada',
+        target_profiles: list[str] | None = None,
+):
+        """Force a consistent *workload* WCET across RTIC and Ada.
+
+        Motivation:
+            The RTIC and Ada implementations can have different measured Whetstone WCET
+            due to differing math/runtime libraries. For experiments focused on
+            *runtime overhead* differences, we want the computational workload to be
+            identical so it is not a confounding factor.
+
+        Policy implemented here:
+            Use Ada's measured Whetstone WCET values as the canonical workload, and
+            overwrite the RTIC workload operations (rp/ocp/alr) with those values.
+
+        Notes:
+            - This function does not scale anything; it only harmonizes baseline
+                workload WCETs.
+            - It returns a deep-copied dict.
+        """
+
+        if target_profiles is None:
+            target_profiles = ['rtic']
+
+        if source_profile not in wcet_data:
+                raise ValueError(f"Source WCET profile '{source_profile}' not found")
+
+        scaled_data = deepcopy(wcet_data)
+        src_ops = scaled_data[source_profile].get('operations', {})
+
+        # Map RTIC workload keys -> Ada whetstone keys
+        mapping = {
+                'rp_workload': 'rp_small_whetstone',
+                'ocp_workload': 'ocp_small_whetstone',
+                'alr_workload': 'alr_small_whetstone',
+        }
+
+        for profile in target_profiles:
+                if profile not in scaled_data:
+                        continue
+                tgt_ops = scaled_data[profile].get('operations', {})
+                for rtic_key, ada_key in mapping.items():
+                        if ada_key in src_ops and rtic_key in tgt_ops:
+                                tgt_ops[rtic_key] = src_ops[ada_key]
+
+        return scaled_data
+
+
 def substitute_values(template, wcet_dict):
     """
     Substitute WCET values into template.

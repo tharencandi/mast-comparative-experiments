@@ -37,6 +37,15 @@ Examples:
     parser.add_argument('--experiment-ii-config', type=str, default=None, help='Run Experiment II using the specified config JSON')
     parser.add_argument('--experiment-iii-config', type=str, default=None, help='Run Experiment III using the specified config JSON')
 
+    # Overhead-focused policy switch: keep computational workload identical.
+    # Default is None so Experiment III can fall back to config, while Experiment I defaults to True.
+    parser.add_argument(
+        '--use-same-whetstone-wcet',
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help='Force RTIC workload WCETs to match Ada whetstone WCETs (removes workload as a factor).',
+    )
+
     return parser
 
 
@@ -48,10 +57,11 @@ def main(argv: list[str] | None = None) -> int:
         return run_experiment_ii(args.experiment_ii_config)
 
     if args.experiment_iii_config:
-        return run_experiment_iii(args.experiment_iii_config)
+        return run_experiment_iii(args.experiment_iii_config, use_same_whetstone_wcet=args.use_same_whetstone_wcet)
 
     models = None
     if args.models:
         models = [m.strip() for m in args.models.split(',') if m.strip()]
 
-    return run_experiment(max_k=args.max_k, step=args.step, models=models)
+    use_same = True if args.use_same_whetstone_wcet is None else bool(args.use_same_whetstone_wcet)
+    return run_experiment(max_k=args.max_k, step=args.step, models=models, use_same_whetstone_wcet=use_same)

@@ -20,9 +20,17 @@ Edit `experiment_iii_config.json`:
 - `models` (any of `rtic_independent`, `rtic_offset`, `ada_independent`, `ada_offset`)
 - `output` (Excel filename)
 
+Optional:
+- `use_same_whetstone_wcet` (default: true)
+  - If true, RTIC workload WCETs are overwritten with Ada’s measured Whetstone WCETs.
+  - This removes “math library WCET differences” as a confounding factor.
+
 ## Run
 - `./run_experiment_iii.sh`
 - or `python3 src/experiment.py --experiment-iii-config experiment_iii_config.json`
+
+Override the config from CLI:
+- `python3 src/experiment.py --experiment-iii-config experiment_iii_config.json --no-use-same-whetstone-wcet`
 
 ## Interpretation
 As period decreases, activation frequency increases and overhead dominates sooner.

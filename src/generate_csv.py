@@ -733,6 +733,12 @@ def main():
         description='Convert MAST analysis results to Excel format'
     )
     parser.add_argument(
+        '--out-dir',
+        type=str,
+        default=None,
+        help='Directory containing analysis outputs (default: ./out). Reports are written under <out-dir>/reports/.',
+    )
+    parser.add_argument(
         '--output', '-o',
         type=str,
         default=None,
@@ -763,10 +769,10 @@ def main():
     print("MAST Analysis Results to Excel Converter")
     print("="*80)
     
-    output_dir = Path(MAST_OUTPUT)
+    output_dir = Path(args.out_dir) if args.out_dir else Path(MAST_OUTPUT)
     if not output_dir.exists():
-        print(f"✗ Output directory '{MAST_OUTPUT}' not found!")
-        print("  Run execute_mast_analysis.sh first.")
+        print(f"✗ Output directory '{output_dir}' not found!")
+        print("  Run a baseline/experiment first to generate analysis outputs.")
         return 1
     
     # Find all analysis files (in subdirectories or root)
