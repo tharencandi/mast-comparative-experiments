@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from .logging_utils import setup_logging
-from .mast_analysis import run_offset_based_slack
+from .mast_analysis import run_mast_analysis_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
 from .graphs import generate_graphs
 
@@ -35,9 +35,11 @@ def run_experiment(
 
     variant = 'workload_same_wcet' if use_same_whetstone_wcet else 'workload_native_wcet'
     out_dir = project_dir / 'out' / 'experiments' / 'exp_i' / variant
+    models_root = models_dir / 'experiments' / 'exp_i' / variant
 
     models_dir.mkdir(exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    models_root.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
     print("MAST WCET SCALING EXPERIMENT (I)")
@@ -73,6 +75,7 @@ def run_experiment(
                 experiment_id=f'k{k}',
                 rtic_profile='rtic',
                 models_to_generate=models,
+                models_root=models_root,
             )
         except Exception as exc:
             logger.error("Model generation failed (k=%s)", k)
@@ -87,7 +90,7 @@ def run_experiment(
             current_step += 1
             print(f"\n[{current_step}/{total_steps}] Analyzing {model} (k={k})...")
 
-            model_file = models_dir / model / f'k{k}.txt'
+            model_file = models_root / model / f'k{k}.txt'
             output_file = out_dir / model / f'k{k}_analysis.txt'
 
             if not model_file.exists():
@@ -95,7 +98,8 @@ def run_experiment(
                 print(f"✗ Model file not found: {model_file}")
                 continue
 
-            ok = run_offset_based_slack(model_file, output_file, logger=logger)
+            analysis = 'offset_based' if model.endswith('_offset') else 'classic_rm'
+            ok = run_mast_analysis_slack(model_file, output_file, analysis=analysis, logger=logger)
             if not ok:
                 print("✗ MAST analysis failed!")
                 continue

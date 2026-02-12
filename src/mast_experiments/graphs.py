@@ -4,6 +4,24 @@ from pathlib import Path
 from typing import Any
 
 
+def _header_index(ws) -> dict[str, int]:
+    """Build a map of header name -> 0-based column index from the first row."""
+    header = [cell.value for cell in ws[1]]
+    index: dict[str, int] = {}
+    for i, value in enumerate(header):
+        if isinstance(value, str) and value:
+            index[value] = i
+    return index
+
+
+def _require_columns(header_map: dict[str, int], required: list[str], *, sheet: str) -> bool:
+    missing = [name for name in required if name not in header_map]
+    if missing:
+        print(f"✗ Sheet '{sheet}' is missing required columns: {', '.join(missing)}")
+        return False
+    return True
+
+
 def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
     """Generate comprehensive graphs for Experiment I output."""
     if not excel_file.exists():
@@ -12,14 +30,14 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
 
     try:
         from openpyxl import load_workbook  # type: ignore
-    except Exception:
+    except ImportError:
         print("✗ Missing dependency: openpyxl (required for graph generation)")
         return
 
     try:
         from matplotlib import pyplot as plt  # type: ignore
         from matplotlib import cm  # type: ignore
-    except Exception:
+    except ImportError:
         print("✗ Missing dependency: matplotlib (required for graph generation)")
         return
 
@@ -58,15 +76,22 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
 
         ws = wb[sheet_name]
 
+        header_map = _header_index(ws)
+        if not _require_columns(header_map, ['k_factor', 'system_slack_%'], sheet=sheet_name):
+            continue
+
+        k_idx = header_map['k_factor']
+        sys_idx = header_map['system_slack_%']
+
         k_factors = []
         system_slacks = []
 
         for row in ws.iter_rows(min_row=2, values_only=True):
-            k_val = to_float(row[0])
+            k_val = to_float(row[k_idx])
             if k_val is None:
                 continue
             k_factors.append(k_val)
-            slack_val = to_float(row[1])  # system_slack_% is column 1
+            slack_val = to_float(row[sys_idx])
             system_slacks.append(float(slack_val) if slack_val is not None else 0)
 
         all_model_data[sheet_name] = {
@@ -106,18 +131,26 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
 
         ws = wb[sheet_name]
 
+        header_map = _header_index(ws)
+        if not _require_columns(header_map, ['k_factor', 'cpu_utilization_%', 'cpu_slack_%'], sheet=sheet_name):
+            continue
+
+        k_idx = header_map['k_factor']
+        util_idx = header_map['cpu_utilization_%']
+        cpu_slack_idx = header_map['cpu_slack_%']
+
         k_factors = []
         cpu_utilizations = []
         cpu_slacks = []
 
         for row in ws.iter_rows(min_row=2, values_only=True):
-            k_val = to_float(row[0])
+            k_val = to_float(row[k_idx])
             if k_val is None:
                 continue
             k_factors.append(k_val)
 
-            util_val = to_float(row[3])  # cpu_utilization_%
-            slack_val = to_float(row[2])  # cpu_slack_%
+            util_val = to_float(row[util_idx])
+            slack_val = to_float(row[cpu_slack_idx])
 
             cpu_utilizations.append(float(util_val) if util_val is not None else 0)
             cpu_slacks.append(float(slack_val) if slack_val is not None else 0)
@@ -164,6 +197,24 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
         ws = wb[sheet_name]
         header: list[Any] = [cell.value for cell in ws[1]]
 
+        header_map = _header_index(ws)
+        if not _require_columns(
+            header_map,
+            ['k_factor', 'system_slack_%', 'cpu_slack_%', 'cpu_utilization_%'],
+            sheet=sheet_name,
+        ):
+            continue
+
+        k_idx = header_map['k_factor']
+        sys_idx = header_map['system_slack_%']
+        cpu_slack_idx = header_map['cpu_slack_%']
+        util_idx = header_map['cpu_utilization_%']
+
+        slack_cols: list[tuple[str, int]] = []
+        for i, cell_val in enumerate(header):
+            if isinstance(cell_val, str) and cell_val.endswith('_slack_%'):
+                slack_cols.append((cell_val.replace('_slack_%', ''), i))
+
         k_factors: list[float] = []
         system_slacks: list[float] = []
         cpu_slacks: list[float] = []
@@ -171,31 +222,27 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
         slack_data: dict[str, list[float]] = {}
 
         for row in ws.iter_rows(min_row=2, values_only=True):
-            k_val = to_float(row[0])
+            k_val = to_float(row[k_idx])
             if k_val is None:
                 continue
             k_factors.append(k_val)
 
-            system_slack_val = to_float(row[1])
-            cpu_slack_val = to_float(row[2])
-            util_val = to_float(row[3])
+            system_slack_val = to_float(row[sys_idx])
+            cpu_slack_val = to_float(row[cpu_slack_idx])
+            util_val = to_float(row[util_idx])
 
             system_slacks.append(float(system_slack_val) if system_slack_val is not None else 0)
             cpu_slacks.append(float(cpu_slack_val) if cpu_slack_val is not None else 0)
             cpu_utilizations.append(float(util_val) if util_val is not None else 0)
 
-            for i in range(4, len(header), 2):
-                cell_val = header[i]
-                if isinstance(cell_val, str) and cell_val.endswith('_slack_%'):
-                    trans_name = cell_val.replace('_slack_%', '')
+            for trans_name, idx in slack_cols:
+                if trans_name not in slack_data:
+                    slack_data[trans_name] = []
 
-                    if trans_name not in slack_data:
-                        slack_data[trans_name] = []
-
-                    slack_val_any: Any = row[i]
-                    if isinstance(slack_val_any, str):
-                        slack_val_any = float(slack_val_any.rstrip('%'))
-                    slack_data[trans_name].append(float(slack_val_any) if slack_val_any is not None else 0.0)
+                slack_val_any: Any = row[idx]
+                if isinstance(slack_val_any, str):
+                    slack_val_any = float(slack_val_any.rstrip('%'))
+                slack_data[trans_name].append(float(slack_val_any) if slack_val_any is not None else 0.0)
 
         fig = plt.figure(figsize=(16, 12))
         gs = fig.add_gridspec(3, 1, hspace=0.3)
@@ -261,24 +308,33 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
         ws = wb[sheet_name]
         header: list[Any] = [cell.value for cell in ws[1]]
 
+        header_map = _header_index(ws)
+        if 'k_factor' not in header_map:
+            print(f"✗ Sheet '{sheet_name}' is missing required column: k_factor")
+            continue
+        k_idx = header_map['k_factor']
+
+        slack_col_indices: list[int] = [
+            i for i, cell_val in enumerate(header)
+            if isinstance(cell_val, str) and cell_val.endswith('_slack_%')
+        ]
+
         k_factors = []
         min_slacks = []
 
         for row in ws.iter_rows(min_row=2, values_only=True):
-            k_val = to_float(row[0])
+            k_val = to_float(row[k_idx])
             if k_val is None:
                 continue
             k_factors.append(k_val)
 
             slack_values = []
-            for i in range(2, len(header), 2):
-                cell_val = header[i]
-                if isinstance(cell_val, str) and cell_val.endswith('_slack_%'):
-                    if row[i] is not None:
-                        slack_val_any: Any = row[i]
-                        if isinstance(slack_val_any, str):
-                            slack_val_any = float(slack_val_any.rstrip('%'))
-                        slack_values.append(float(slack_val_any))
+            for idx in slack_col_indices:
+                if row[idx] is not None:
+                    slack_val_any: Any = row[idx]
+                    if isinstance(slack_val_any, str):
+                        slack_val_any = float(slack_val_any.rstrip('%'))
+                    slack_values.append(float(slack_val_any))
 
             min_slack = min(slack_values) if slack_values else 0
             min_slacks.append(min_slack)
@@ -317,13 +373,13 @@ def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list
 
     try:
         from openpyxl import load_workbook  # type: ignore
-    except Exception:
+    except ImportError:
         print("✗ Missing dependency: openpyxl (required for graph generation)")
         return
 
     try:
         from matplotlib import pyplot as plt  # type: ignore
-    except Exception:
+    except ImportError:
         print("✗ Missing dependency: matplotlib (required for graph generation)")
         return
 
@@ -364,15 +420,21 @@ def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list
 
         ws = wb[sheet_name]
 
+        header_map = _header_index(ws)
+        if not _require_columns(header_map, ['period_s', 'system_slack_%'], sheet=sheet_name):
+            continue
+        period_idx = header_map['period_s']
+        sys_idx = header_map['system_slack_%']
+
         periods = []
         system_slacks = []
 
         for row in ws.iter_rows(min_row=2, values_only=True):
-            period_val = to_float(row[0])
+            period_val = to_float(row[period_idx])
             if period_val is None:
                 continue
             periods.append(period_val)
-            slack_val = to_float(row[1])
+            slack_val = to_float(row[sys_idx])
             system_slacks.append(float(slack_val) if slack_val is not None else 0)
 
         all_model_data[sheet_name] = {
@@ -496,15 +558,21 @@ def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list
 
         ws = wb[sheet_name]
 
+        header_map = _header_index(ws)
+        if not _require_columns(header_map, ['period_s', 'cpu_utilization_%'], sheet=sheet_name):
+            continue
+        period_idx = header_map['period_s']
+        util_idx = header_map['cpu_utilization_%']
+
         periods = []
         utilizations = []
 
         for row in ws.iter_rows(min_row=2, values_only=True):
-            period_val = to_float(row[0])
+            period_val = to_float(row[period_idx])
             if period_val is None:
                 continue
             periods.append(period_val)
-            util_val = to_float(row[3])
+            util_val = to_float(row[util_idx])
             utilizations.append(float(util_val) if util_val is not None else 0)
 
         plt.plot(periods, utilizations, marker='o', linewidth=2.5,

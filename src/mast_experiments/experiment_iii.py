@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from .logging_utils import setup_logging
-from .mast_analysis import run_offset_based_slack
+from .mast_analysis import run_mast_analysis_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
 from .graphs import generate_graphs_experiment_iii
 
@@ -40,9 +40,11 @@ def run_experiment_iii(config_path: str | Path, *, use_same_whetstone_wcet: bool
 
     variant = 'workload_same_wcet' if use_same_whetstone_wcet else 'workload_native_wcet'
     out_dir = project_dir / 'out' / 'experiments' / 'exp_iii' / variant
+    models_root = models_dir / 'experiments' / 'exp_iii' / variant
 
     models_dir.mkdir(exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    models_root.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
     print("EXPERIMENT III: OVERHEAD EFFICIENCY COMPARISON")
@@ -88,6 +90,7 @@ def run_experiment_iii(config_path: str | Path, *, use_same_whetstone_wcet: bool
                 rtic_profile='rtic',
                 models_to_generate=models,
                 period_scale_factor=period_scale_factor,
+                models_root=models_root,
             )
         except Exception as exc:
             logger.error("Model generation failed for period=%s", period)
@@ -102,7 +105,7 @@ def run_experiment_iii(config_path: str | Path, *, use_same_whetstone_wcet: bool
             current_count += 1
             print(f"\n[{current_count}/{total_analyses}] Analyzing {model} (period={period:.4f}s)...")
 
-            model_file = models_dir / model / f'{period_id}.txt'
+            model_file = models_root / model / f'{period_id}.txt'
             output_file = out_dir / model / f'{period_id}_analysis.txt'
 
             if not model_file.exists():
@@ -110,7 +113,8 @@ def run_experiment_iii(config_path: str | Path, *, use_same_whetstone_wcet: bool
                 print(f"✗ Model file not found: {model_file}")
                 continue
 
-            ok = run_offset_based_slack(model_file, output_file, logger=logger)
+            analysis = 'offset_based' if model.endswith('_offset') else 'classic_rm'
+            ok = run_mast_analysis_slack(model_file, output_file, analysis=analysis, logger=logger)
             if not ok:
                 print("✗ MAST analysis failed!")
                 continue

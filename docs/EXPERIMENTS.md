@@ -9,6 +9,11 @@ This repo contains a small pipeline:
 
 The CLI entrypoint is `python3 src/experiment.py`.
 
+## Analysis type mapping
+
+- Independent models (`*_independent`) are analyzed with `mast_analysis classic_rm -slack`.
+- Offset models (`*_offset`) are analyzed with `mast_analysis offset_based -slack`.
+
 ## Baseline (single-pass analysis)
 
 **Goal:** generate baseline models with the original WCET values and run a single MAST analysis pass.

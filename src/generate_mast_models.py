@@ -21,6 +21,7 @@ import logging
 import re
 from pathlib import Path
 from copy import deepcopy
+from typing import Optional
 
 
 def load_wcet_values(script_dir):
@@ -311,7 +312,15 @@ def modify_periods_and_deadlines(template_text, period_scale_factor):
     return result
 
 
-def generate_and_save_models(script_dir, wcet_data, experiment_id=None, rtic_profile='rtic', models_to_generate=None, period_scale_factor=1.0):
+def generate_and_save_models(
+    script_dir,
+    wcet_data,
+    experiment_id=None,
+    rtic_profile='rtic',
+    models_to_generate=None,
+    period_scale_factor=1.0,
+    models_root: Optional[Path] = None,
+):
     """Generate models and save to output directories.
     
     Args:
@@ -324,8 +333,9 @@ def generate_and_save_models(script_dir, wcet_data, experiment_id=None, rtic_pro
         period_scale_factor: Scaling factor for periods and deadlines (for Experiment III)
     """
     logger = setup_logging(script_dir)
-    #models folder is one level up from script_dir
-    models_folder = Path(script_dir).parent / 'models'
+
+    # Models folder is one level up from script_dir unless overridden.
+    models_folder = models_root if models_root is not None else (Path(script_dir).parent / 'models')
 
     if rtic_profile not in wcet_data:
         raise ValueError(

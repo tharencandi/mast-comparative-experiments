@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from .logging_utils import setup_logging
-from .mast_analysis import run_offset_based_slack
+from .mast_analysis import run_mast_analysis_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
 
 from generate_mast_models import (
@@ -39,9 +39,11 @@ def run_experiment_ii(config_path: str | Path) -> int:
     project_dir = script_dir.parent
     models_dir = project_dir / 'models'
     out_dir = project_dir / 'out' / 'experiments' / 'exp_ii'
+    models_root = models_dir / 'experiments' / 'exp_ii'
 
     models_dir.mkdir(exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    models_root.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
     print("EXPERIMENT II: MAXIMUM SUSTAINABLE UTILISATION")
@@ -80,6 +82,7 @@ def run_experiment_ii(config_path: str | Path) -> int:
                 experiment_id=round_id,
                 rtic_profile=rtic_profile,
                 models_to_generate=[model],
+                models_root=models_root,
             )
         except Exception as exc:
             logger.error("Model generation failed for %s - %s", model, round_id)
@@ -92,7 +95,7 @@ def run_experiment_ii(config_path: str | Path) -> int:
 
         print(f"\nAnalyzing {model}...")
 
-        model_file = models_dir / model / f'{round_id}.txt'
+        model_file = models_root / model / f'{round_id}.txt'
         output_file = out_dir / model / f'{round_id}_analysis.txt'
 
         if not model_file.exists():
@@ -100,7 +103,8 @@ def run_experiment_ii(config_path: str | Path) -> int:
             print(f"✗ Model file not found: {model_file}")
             continue
 
-        ok = run_offset_based_slack(model_file, output_file, logger=logger)
+        analysis = 'offset_based' if str(model).endswith('_offset') else 'classic_rm'
+        ok = run_mast_analysis_slack(model_file, output_file, analysis=analysis, logger=logger)
         if not ok:
             print("✗ MAST analysis failed!")
             continue

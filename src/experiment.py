@@ -16,7 +16,8 @@ from mast_experiments.logging_utils import setup_logging  # noqa: F401
 from mast_experiments.experiment_i import run_experiment  # noqa: F401
 from mast_experiments.experiment_ii import run_experiment_ii  # noqa: F401
 from mast_experiments.experiment_iii import run_experiment_iii  # noqa: F401
-from mast_experiments.graphs import generate_graphs, generate_graphs_experiment_iii  # noqa: F401
+from mast_experiments.graphs import generate_graphs  # noqa: F401
+from mast_experiments.graphs import generate_graphs_experiment_iii  # noqa: F401
 
 
 if __name__ == "__main__":
