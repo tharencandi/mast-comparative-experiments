@@ -7,7 +7,17 @@
 
 set -e
 
-cd "$(dirname "$0")/src"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+
+config_path="${script_dir}/experiment_iii_config.json"
+if [ -n "$1" ]; then
+	if [ -f "$1" ]; then
+		config_path="$1"
+		shift
+	fi
+fi
+
+cd "${script_dir}/src"
 
 echo "================================================================================"
 echo "EXPERIMENT III: Overhead Efficiency Comparison"
@@ -19,12 +29,16 @@ echo "  - Progressively decrease the period of the regular producer task"
 echo "  - Maintain proportional deadlines"
 echo "  - Test how efficiently each framework handles increasing frequency"
 echo ""
-echo "Configuration: ../experiment_iii_config.json"
+echo "Configuration: ${config_path}"
 echo ""
-echo "Press Ctrl+C to cancel, or Enter to continue..."
-read
+if [[ " $* " == *" --help "* ]] || [[ " $* " == *" -h "* ]] || [[ ! -t 0 ]]; then
+	:
+else
+	echo "Press Ctrl+C to cancel, or Enter to continue..."
+	read
+fi
 
-python3 experiment.py --experiment-iii-config ../experiment_iii_config.json
+python3 experiment.py --experiment-iii-config "${config_path}" "$@"
 
 echo ""
 echo "================================================================================"

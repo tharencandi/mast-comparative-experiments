@@ -15,6 +15,8 @@ For standard analysis, creates one sheet per model.
 import re
 import argparse
 from pathlib import Path
+from datetime import datetime, timezone
+import json
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 
@@ -49,6 +51,611 @@ WCET_OP_NAMES = {
 }
 
 
+WCET_TASK_ALIASES = {
+    'regular_producer': [
+        'regular_producer_small_whetstone',
+        'rp_small_whetstone',
+        'regular_producer',
+        'rp',
+    ],
+    'on_call_producer': [
+        'on_call_producer_small_whetstone',
+        'ocp_small_whetstone',
+        'on_call_producer',
+        'ocp',
+    ],
+    'activation_log_reader': [
+        'activation_log_reader_small_whetstone',
+        'alr_small_whetstone',
+        'activation_log_reader',
+        'alr',
+    ],
+}
+
+
+def normalize_transaction_names_for_model(model_type: str | None, transactions: list[dict]) -> None:
+    """Normalize equivalent transaction names for clearer cross-framework comparison.
+
+    In Ada models, `interrupt_transaction` corresponds to RTIC's
+    `ees_transaction`. Export it under `ees_transaction` so Excel sheet
+    headers and downstream comparisons use a consistent label.
+    """
+    if not model_type or not model_type.startswith('ada_'):
+        return
+    for trans in transactions:
+        if trans.get('transaction') == 'interrupt_transaction':
+            trans['transaction'] = 'ees_transaction'
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_run_metadata(out_dir: Path) -> dict:
+    """Load metadata.json written by experiment runners (if present)."""
+    path = out_dir / 'metadata.json'
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return {}
+
+
+def add_metadata_sheet(wb: Workbook, *, out_dir: Path, args: argparse.Namespace, config_data=None) -> None:
+    """Add a 'metadata' sheet to the workbook for reproducibility."""
+    ws = wb.create_sheet(title='metadata', index=0)
+
+    run_meta = load_run_metadata(out_dir)
+
+    def excel_safe(value):
+        """Convert arbitrary Python objects into something openpyxl can store."""
+        if value is None:
+            return None
+        if isinstance(value, (str, int, float, bool)):
+            return value
+        # openpyxl supports datetime/date types too, but keep it simple.
+        try:
+            return json.dumps(value, sort_keys=True)
+        except TypeError:
+            return str(value)
+
+    rows = [
+        ("generated_at_utc", _utc_now_iso()),
+        ("out_dir", str(out_dir)),
+        ("mode", "experiment" if args.experiment else "standard"),
+        ("experiment_type", args.experiment_type),
+        ("output_filename", args.output),
+        ("config_path", args.config),
+    ]
+
+    # Include runner-provided metadata (git commit, mast version, flags, etc.)
+    for k in sorted(run_meta.keys()):
+        if k in {"generated_at_utc"}:
+            continue
+        rows.append((f"run.{k}", run_meta.get(k)))
+
+    # Include config content (small) if available
+    if isinstance(config_data, dict) and config_data:
+        rows.append(("config.name", config_data.get('name')))
+        rows.append(("config.output", config_data.get('output')))
+
+    ws.append(["key", "value"])
+    ws["A1"].font = Font(bold=True)
+    ws["B1"].font = Font(bold=True)
+
+    for key, value in rows:
+        ws.append([key, excel_safe(value)])
+
+    ws.column_dimensions['A'].width = 34
+    ws.column_dimensions['B'].width = 80
+
+
+def add_failure_summary_sheet(wb: Workbook, results_by_model: dict, *, experiment_type: str | None) -> None:
+    """Add a 'failure_summary' sheet.
+
+    For each model sheet, identifies the first sweep point where any transaction/event slack < 0,
+    and reports the most critical transaction/event at that point.
+    """
+    if not results_by_model:
+        return
+
+    ws = wb.create_sheet(title='failure_summary', index=0)
+
+    ws.append([
+        'model',
+        'sweep',
+        'first_failure_point',
+        'critical_transaction',
+        'critical_event',
+        'slack',
+        'r_max',
+        'blocking',
+        'cpu_utilization',
+        'system_slack',
+    ])
+
+    header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal='center', wrap_text=True)
+
+    def sweep_label(value):
+        # value can be float (k) or string (rX, p0.0100)
+        return value
+
+    for model_type, results_list in results_by_model.items():
+        first_fail = None
+        for point in results_list:
+            # pick the most critical transaction/event at this sweep point
+            critical = None
+            for t in point.get('transactions', []):
+                s = t.get('slack')
+                if s is None:
+                    continue
+                if critical is None or s < critical.get('slack', 0):
+                    critical = t
+
+            if critical and critical.get('slack') is not None and critical['slack'] < 0:
+                first_fail = (point, critical)
+                break
+
+        if first_fail is None:
+            ws.append([model_type, experiment_type, None, None, None, None, None, None, None, None])
+            continue
+
+        point, critical = first_fail
+        ws.append([
+            model_type,
+            experiment_type,
+            sweep_label(point.get('k')),
+            critical.get('transaction'),
+            critical.get('event'),
+            critical.get('slack'),
+            critical.get('r_max'),
+            critical.get('blocking'),
+            point.get('cpu_utilization'),
+            point.get('system_slack'),
+        ])
+
+    # widths
+    ws.column_dimensions['A'].width = 22
+    ws.column_dimensions['B'].width = 10
+    ws.column_dimensions['C'].width = 18
+    ws.column_dimensions['D'].width = 24
+    ws.column_dimensions['E'].width = 22
+    ws.column_dimensions['F'].width = 10
+    ws.column_dimensions['G'].width = 12
+    ws.column_dimensions['H'].width = 12
+    ws.column_dimensions['I'].width = 16
+    ws.column_dimensions['J'].width = 14
+
+
+def _min_transaction_slack(point: dict) -> tuple[float | None, str | None, str | None, float | None, float | None]:
+    """Return (min_slack, transaction, event, r_max, blocking) for a sweep point."""
+    best = None
+    for t in point.get('transactions', []):
+        s = t.get('slack')
+        if s is None:
+            continue
+        if best is None or s < best[0]:
+            best = (s, t.get('transaction'), t.get('event'), t.get('r_max'), t.get('blocking'))
+    return best if best is not None else (None, None, None, None, None)
+
+
+def _first_failure_point(results_list: list[dict]) -> tuple[dict | None, dict | None]:
+    """Return (point, critical_transaction_dict) for first failing point (min slack < 0)."""
+    for point in results_list:
+        critical = None
+        for t in point.get('transactions', []):
+            s = t.get('slack')
+            if s is None:
+                continue
+            if critical is None or s < critical.get('slack', 0):
+                critical = t
+        if critical and critical.get('slack') is not None and critical['slack'] < 0:
+            return point, critical
+    return None, None
+
+
+def _max_transaction_rmax(point: dict) -> tuple[float | None, str | None, str | None]:
+    """Return (max_rmax, transaction, event) for a sweep point."""
+    best = None
+    for t in point.get('transactions', []):
+        r = t.get('r_max')
+        if r is None:
+            continue
+        if best is None or r > best[0]:
+            best = (r, t.get('transaction'), t.get('event'))
+    return best if best is not None else (None, None, None)
+
+
+def _safe_cpu_util_before_failure(results_list: list[dict]) -> tuple[float | None, float | None, dict | None, dict | None]:
+    """Return (max_safe_util, util_at_first_fail, fail_point, critical_trans)."""
+    max_safe_util = None
+    fail_point, critical = _first_failure_point(results_list)
+
+    for point in results_list:
+        crit = _min_transaction_slack(point)[0]
+        util = point.get('cpu_utilization')
+        if util is None:
+            continue
+        if crit is not None and crit >= 0:
+            max_safe_util = util if max_safe_util is None else max(max_safe_util, util)
+        else:
+            break
+
+    util_at_fail = fail_point.get('cpu_utilization') if fail_point else None
+    return max_safe_util, util_at_fail, fail_point, critical
+
+
+def _linear_regression_slope(xs: list[float], ys: list[float]) -> float | None:
+    """Simple least-squares slope m for y = m*x + b."""
+    if len(xs) < 2 or len(xs) != len(ys):
+        return None
+    n = float(len(xs))
+    sx = sum(xs)
+    sy = sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    denom = n * sxx - sx * sx
+    if denom == 0:
+        return None
+    return (n * sxy - sx * sy) / denom
+
+
+def add_pairwise_comparison_sheets(wb: Workbook, results_by_model: dict, *, experiment_type: str | None) -> None:
+    """Add paired Ada vs RTIC sheets (independent + offset) with deltas.
+
+    Sheets:
+      - compare_independent
+      - compare_offset
+    """
+    pairs = [
+        ('independent', 'rtic_independent', 'ada_independent'),
+        ('offset', 'rtic_offset', 'ada_offset'),
+    ]
+
+    def add_pair(sheet_name: str, rtic_key: str, ada_key: str) -> None:
+        rtic_list = results_by_model.get(rtic_key)
+        ada_list = results_by_model.get(ada_key)
+        if not rtic_list or not ada_list:
+            return
+
+        # Map by k_sort for robust alignment
+        rtic_map = {r.get('k_sort', r.get('k')): r for r in rtic_list}
+        ada_map = {r.get('k_sort', r.get('k')): r for r in ada_list}
+        keys = sorted(set(rtic_map.keys()) & set(ada_map.keys()))
+
+        ws = wb.create_sheet(title=sheet_name[:31], index=0)
+
+        sweep_col = 'sweep'
+        if experiment_type and experiment_type.lower() in ['iii', '3']:
+            sweep_col = 'period_s'
+        elif experiment_type and experiment_type.lower() in ['ii', '2']:
+            sweep_col = 'round'
+        else:
+            sweep_col = 'k_factor'
+
+        ws.append([
+            sweep_col,
+            'system_slack_ada', 'system_slack_rtic', 'delta_system_slack',
+            'cpu_slack_ada', 'cpu_slack_rtic', 'delta_cpu_slack',
+            'cpu_util_ada', 'cpu_util_rtic', 'delta_cpu_util',
+            'min_trans_slack_ada', 'min_trans_slack_rtic', 'delta_min_trans_slack',
+            'critical_trans_ada', 'critical_event_ada',
+            'critical_trans_rtic', 'critical_event_rtic',
+        ])
+
+        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF")
+        for cell in ws[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center', wrap_text=True)
+
+        for k in keys:
+            r_rtic = rtic_map[k]
+            r_ada = ada_map[k]
+
+            # display label
+            sweep_val = r_rtic.get('k')
+            if experiment_type and experiment_type.lower() in ['iii', '3']:
+                sweep_val = k  # numeric period
+
+            ada_min_s, ada_t, ada_e, _, _ = _min_transaction_slack(r_ada)
+            rtic_min_s, rtic_t, rtic_e, _, _ = _min_transaction_slack(r_rtic)
+
+            ws.append([
+                sweep_val,
+                r_ada.get('system_slack'), r_rtic.get('system_slack'),
+                (r_rtic.get('system_slack') - r_ada.get('system_slack')) if (r_rtic.get('system_slack') is not None and r_ada.get('system_slack') is not None) else None,
+                r_ada.get('cpu_slack'), r_rtic.get('cpu_slack'),
+                (r_rtic.get('cpu_slack') - r_ada.get('cpu_slack')) if (r_rtic.get('cpu_slack') is not None and r_ada.get('cpu_slack') is not None) else None,
+                r_ada.get('cpu_utilization'), r_rtic.get('cpu_utilization'),
+                (r_rtic.get('cpu_utilization') - r_ada.get('cpu_utilization')) if (r_rtic.get('cpu_utilization') is not None and r_ada.get('cpu_utilization') is not None) else None,
+                ada_min_s, rtic_min_s,
+                (rtic_min_s - ada_min_s) if (rtic_min_s is not None and ada_min_s is not None) else None,
+                ada_t, ada_e,
+                rtic_t, rtic_e,
+            ])
+
+        ws.freeze_panes = 'A2'
+        # reasonable widths
+        for col, width in [('A', 14), ('B', 16), ('C', 16), ('D', 18), ('E', 12), ('F', 12), ('G', 14), ('H', 12), ('I', 12), ('J', 14)]:
+            ws.column_dimensions[col].width = width
+
+    for kind, rtic_key, ada_key in pairs:
+        add_pair(f'compare_{kind}', rtic_key, ada_key)
+
+
+def add_experiment_i_response_tables(wb: Workbook, results_by_model: dict) -> None:
+    """Add Experiment I response-time tables (RTIC vs Ada) for independent/offset."""
+    pairs = [
+        ('independent', 'rtic_independent', 'ada_independent'),
+        ('offset', 'rtic_offset', 'ada_offset'),
+    ]
+
+    header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+
+    for kind, rtic_key, ada_key in pairs:
+        rtic_list = results_by_model.get(rtic_key)
+        ada_list = results_by_model.get(ada_key)
+        if not rtic_list or not ada_list:
+            continue
+
+        rtic_map = {r.get('k_sort', r.get('k')): r for r in rtic_list}
+        ada_map = {r.get('k_sort', r.get('k')): r for r in ada_list}
+        keys = sorted(set(rtic_map.keys()) & set(ada_map.keys()))
+        if not keys:
+            continue
+
+        ws = wb.create_sheet(title=f'exp_i_rmax_{kind}'[:31], index=0)
+        ws.append(['Workload (k)', 'RTIC Response Time (s)', 'Ada Response Time (s)', 'Delta (%)'])
+        for cell in ws[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center', wrap_text=True)
+
+        for k in keys:
+            rtic_point = rtic_map[k]
+            ada_point = ada_map[k]
+
+            rtic_rmax, _, _ = _max_transaction_rmax(rtic_point)
+            ada_rmax, _, _ = _max_transaction_rmax(ada_point)
+            delta_pct = None
+            if rtic_rmax is not None and ada_rmax not in (None, 0):
+                delta_pct = ((rtic_rmax - ada_rmax) / ada_rmax) * 100.0
+
+            ws.append([rtic_point.get('k'), rtic_rmax, ada_rmax, delta_pct])
+
+        ws.freeze_panes = 'A2'
+        ws.column_dimensions['A'].width = 14
+        ws.column_dimensions['B'].width = 24
+        ws.column_dimensions['C'].width = 24
+        ws.column_dimensions['D'].width = 12
+
+
+def add_experiment_ii_breaking_snapshot_sheet(wb: Workbook, results_by_model: dict) -> None:
+    """Add Experiment II breaking-point snapshot including lateness at first miss."""
+    pairs = [
+        ('independent', 'rtic_independent', 'ada_independent'),
+        ('offset', 'rtic_offset', 'ada_offset'),
+    ]
+
+    ws = wb.create_sheet(title='exp_ii_breaking_snapshot', index=0)
+    ws.append([
+        'pair',
+        'framework',
+        'breaking_round',
+        'max_safe_cpu_util_%',
+        'cpu_util_at_first_miss_%',
+        'critical_transaction',
+        'critical_event',
+        'r_max_s',
+        'deadline_s',
+        'lateness_s',
+    ])
+
+    header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal='center', wrap_text=True)
+
+    for kind, rtic_key, ada_key in pairs:
+        for framework, model_key in [('rtic', rtic_key), ('ada', ada_key)]:
+            results_list = results_by_model.get(model_key) or []
+            if not results_list:
+                continue
+
+            max_safe_util, util_at_fail, fail_point, critical = _safe_cpu_util_before_failure(results_list)
+            trans = critical.get('transaction') if critical else None
+            deadline = DEADLINES.get(trans) if trans else None
+            r_max = critical.get('r_max') if critical else None
+
+            lateness = None
+            if r_max is not None and deadline is not None:
+                lateness = max(0.0, float(r_max) - float(deadline))
+
+            ws.append([
+                kind,
+                framework,
+                fail_point.get('k') if fail_point else None,
+                max_safe_util,
+                util_at_fail,
+                trans,
+                critical.get('event') if critical else None,
+                r_max,
+                deadline,
+                lateness,
+            ])
+
+    ws.freeze_panes = 'A2'
+    for col, width in [('A', 12), ('B', 12), ('C', 14), ('D', 20), ('E', 22), ('F', 22), ('G', 22), ('H', 12), ('I', 12), ('J', 12)]:
+        ws.column_dimensions[col].width = width
+
+
+def add_experiment_iii_overhead_summary_sheet(wb: Workbook, results_by_model: dict) -> None:
+    """Add Experiment III summary with critical frequency and slack-vs-frequency slope."""
+    pairs = [
+        ('independent', 'rtic_independent', 'ada_independent'),
+        ('offset', 'rtic_offset', 'ada_offset'),
+    ]
+
+    ws = wb.create_sheet(title='exp_iii_overhead_summary', index=0)
+    ws.append([
+        'pair',
+        'framework',
+        'critical_frequency_hz',
+        'first_fail_period_s',
+        'slack_slope_pct_per_hz',
+    ])
+
+    header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal='center', wrap_text=True)
+
+    for kind, rtic_key, ada_key in pairs:
+        for framework, model_key in [('rtic', rtic_key), ('ada', ada_key)]:
+            results_list = results_by_model.get(model_key) or []
+            if not results_list:
+                continue
+
+            # critical frequency = max safe frequency (safe means min transaction slack >= 0)
+            safe_freqs = []
+            freqs = []
+            slacks = []
+            first_fail_period = None
+            for point in results_list:
+                period = point.get('k_sort')
+                if period in (None, 0):
+                    continue
+                freq = 1.0 / float(period)
+                min_slack, _, _, _, _ = _min_transaction_slack(point)
+                if min_slack is None:
+                    continue
+                freqs.append(freq)
+                slacks.append(float(min_slack))
+                if min_slack >= 0:
+                    safe_freqs.append(freq)
+                elif first_fail_period is None:
+                    first_fail_period = period
+
+            critical_freq = max(safe_freqs) if safe_freqs else None
+            slope = _linear_regression_slope(freqs, slacks)
+
+            ws.append([
+                kind,
+                framework,
+                critical_freq,
+                first_fail_period,
+                slope,
+            ])
+
+    ws.freeze_panes = 'A2'
+    ws.column_dimensions['A'].width = 12
+    ws.column_dimensions['B'].width = 12
+    ws.column_dimensions['C'].width = 20
+    ws.column_dimensions['D'].width = 20
+    ws.column_dimensions['E'].width = 24
+
+
+def add_comparison_summary_sheet(wb: Workbook, results_by_model: dict, *, experiment_type: str | None) -> None:
+    """Add a compact comparison_summary sheet with threshold metrics."""
+    ws = wb.create_sheet(title='comparison_summary', index=0)
+
+    ws.append([
+        'pair',
+        'metric',
+        'rtic_value',
+        'ada_value',
+        'delta_rtic_minus_ada',
+        'ratio_rtic_over_ada',
+        'rtic_failure_point',
+        'ada_failure_point',
+        'rtic_critical_transaction',
+        'ada_critical_transaction',
+    ])
+
+    header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal='center', wrap_text=True)
+
+    pairs = [
+        ('independent', 'rtic_independent', 'ada_independent'),
+        ('offset', 'rtic_offset', 'ada_offset'),
+    ]
+
+    def threshold_value(results_list: list[dict]) -> float | None:
+        if not results_list:
+            return None
+
+        safe: list[float] = []
+        for r in results_list:
+            k_sort = r.get('k_sort')
+            min_slack = _min_transaction_slack(r)[0]
+            if k_sort is None or min_slack is None:
+                continue
+            if min_slack >= 0:
+                safe.append(float(k_sort))
+
+        # Determine "safe limit" based on experiment type.
+        if experiment_type and experiment_type.lower() in ['iii', '3']:
+            # Smaller period is harder; choose minimum safe period.
+            return min(safe) if safe else None
+        else:
+            # Larger k is harder; choose maximum safe k.
+            return max(safe) if safe else None
+
+    for kind, rtic_key, ada_key in pairs:
+        rtic_list = results_by_model.get(rtic_key) or []
+        ada_list = results_by_model.get(ada_key) or []
+        if not rtic_list or not ada_list:
+            continue
+
+        rtic_thr = threshold_value(rtic_list)
+        ada_thr = threshold_value(ada_list)
+
+        rtic_fail_point, rtic_crit = _first_failure_point(rtic_list)
+        ada_fail_point, ada_crit = _first_failure_point(ada_list)
+
+        ratio = (rtic_thr / ada_thr) if (rtic_thr is not None and ada_thr not in (None, 0)) else None
+        delta = (rtic_thr - ada_thr) if (rtic_thr is not None and ada_thr is not None) else None
+
+        metric = 'max_safe_k' if not (experiment_type and experiment_type.lower() in ['iii', '3']) else 'min_safe_period_s'
+        ws.append([
+            kind,
+            metric,
+            rtic_thr,
+            ada_thr,
+            delta,
+            ratio,
+            rtic_fail_point.get('k') if rtic_fail_point else None,
+            ada_fail_point.get('k') if ada_fail_point else None,
+            rtic_crit.get('transaction') if rtic_crit else None,
+            ada_crit.get('transaction') if ada_crit else None,
+        ])
+
+    ws.freeze_panes = 'A2'
+    ws.column_dimensions['A'].width = 14
+    ws.column_dimensions['B'].width = 18
+    ws.column_dimensions['C'].width = 14
+    ws.column_dimensions['D'].width = 14
+    ws.column_dimensions['E'].width = 18
+    ws.column_dimensions['F'].width = 16
+
+
 def parse_wcet_from_model(model_path, op_name):
     """Extract WCET value for a specific operation from a MAST model file."""
     try:
@@ -69,6 +676,79 @@ def parse_wcet_from_model(model_path, op_name):
         return float(match.group(1))
     except ValueError:
         return None
+
+
+def infer_model_and_run_from_analysis_path(filepath: Path):
+    """Infer model type and run identifier from an analysis file path."""
+    run_name = filepath.stem.replace('_analysis', '')
+    parent_name = filepath.parent.name
+
+    # New structure: .../<model_type>/<run>_analysis.txt
+    if parent_name not in {'out', 'reports', 'experiments'}:
+        return parent_name, run_name
+
+    # Old structure fallback: <model_type>_<run>_analysis.txt
+    m = re.match(r'^(?P<model>.+)_(?P<run>k[\d.]+|r\d+|p[\d_]+|base)$', run_name)
+    if m:
+        return m.group('model'), m.group('run')
+
+    return None, run_name
+
+
+def resolve_model_file(model_type: str | None, run_name: str) -> Path | None:
+    """Resolve corresponding .txt model file for a given analysis output."""
+    if not model_type:
+        return None
+
+    candidates = [
+        MODELS_DIR / model_type / f"{run_name}.txt",
+    ]
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def make_unique_sheet_title(base_title: str, used_titles: set[str]) -> str:
+    """Create a unique Excel-safe sheet title (<=31 chars)."""
+    base = (base_title or 'sheet')[:31]
+    if base not in used_titles:
+        used_titles.add(base)
+        return base
+
+    i = 1
+    while True:
+        suffix = f"_{i}"
+        candidate = f"{base[:31 - len(suffix)]}{suffix}"
+        if candidate not in used_titles:
+            used_titles.add(candidate)
+            return candidate
+        i += 1
+
+
+def extract_task_wcet_rows(model_file: Path | None):
+    """Extract key task WCETs from model file for summary table."""
+    if model_file is None:
+        return []
+
+    rows = []
+    for task_name, aliases in WCET_TASK_ALIASES.items():
+        wcet = None
+        for op_name in aliases:
+            wcet = parse_wcet_from_model(model_file, op_name)
+            if wcet is not None:
+                break
+        rows.append((task_name, wcet))
+    return rows
+
+
+def pretty_model_label(model_type: str | None, run_name: str):
+    if model_type:
+        if run_name == 'base':
+            return model_type
+        return f"{model_type}_{run_name}"
+    return run_name
 
 
 def parse_mast_output(filepath):
@@ -313,6 +993,7 @@ def process_experiment_results(analysis_files, config_data=None):
         
         # Parse the analysis
         results = parse_mast_output(filepath)
+        normalize_transaction_names_for_model(model_type, results['transactions'])
         
         if model_type not in results_by_model:
             results_by_model[model_type] = []
@@ -343,55 +1024,101 @@ def process_experiment_results(analysis_files, config_data=None):
 
 
 def create_standard_workbook(analysis_files):
-    """Create workbook for standard analysis (one sheet per file)."""
+    """Create workbook for standard analysis (one sheet per file).
+
+    Layout matches paper-style summary:
+    - Task/WCET table
+    - Transaction summary table
+    - System slack and total utilization lines
+    """
     wb = Workbook()
-    wb.remove(wb.active)
+    active_ws = wb.active
+    if active_ws is not None:
+        wb.remove(active_ws)
+
+    header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    used_titles = set()
     
     for filepath in analysis_files:
-        model_name = filepath.stem.replace('_analysis', '')
+        model_type, run_name = infer_model_and_run_from_analysis_path(filepath)
+        model_label = pretty_model_label(model_type, run_name)
+
+        sheet_title = make_unique_sheet_title(model_label, used_titles)
+
+        model_file = resolve_model_file(model_type, run_name)
+        wcet_rows = extract_task_wcet_rows(model_file)
         results = parse_mast_output(filepath)
-        
-        ws = wb.create_sheet(title=model_name[:31])  # Excel sheet name limit
-        
-        # Write header
-        header = ['Transaction', 'Event', 'Referenced_Event', 'R_min', 'R_max', 'Worst_Blocking_Time', 'Jitter', 'Slack']
-        ws.append(header)
-        
-        # Style header
-        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-        header_font = Font(bold=True, color="FFFFFF")
-        for cell in ws[1]:
+        normalize_transaction_names_for_model(model_type, results['transactions'])
+
+        ws = wb.create_sheet(title=sheet_title)
+
+        # Model header
+        ws.append(["Model", model_label])
+        ws["A1"].font = Font(bold=True)
+        ws["B1"].font = Font(bold=True)
+        ws.append(["Analysis file", str(filepath)])
+        ws.append(["Model file", str(model_file) if model_file else "(not found)"])
+        ws.append([])
+
+        # Task WCET table
+        ws.append(['Task', 'WCET'])
+        for cell in ws[5]:
             cell.fill = header_fill
             cell.font = header_font
             cell.alignment = Alignment(horizontal='center')
-        
-        # Write data
+
+        for task_name, wcet in wcet_rows:
+            ws.append([task_name, wcet])
+
+        ws.append([])
+
+        # Transaction summary table
+        tx_header_row = ws.max_row + 1
+        ws.append(['Transaction', 'R_min', 'R_max', 'Slack', 'Worst blocking time', 'Jitter'])
+        for cell in ws[tx_header_row]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='center')
+
         for trans in results['transactions']:
+            tx_name = trans.get('transaction')
+            event = trans.get('event')
+            display_name = tx_name if not event else f"{tx_name} {event}"
             ws.append([
-                trans['transaction'],
-                trans['event'],
-                trans['referenced_event'],
-                trans['r_min'],
-                trans['r_max'],
-                trans['blocking'],
-                trans['jitter'],
-                trans['slack']
+                display_name,
+                trans.get('r_min'),
+                trans.get('r_max'),
+                trans.get('slack'),
+                trans.get('blocking'),
+                trans.get('jitter'),
             ])
-        
+
+        ws.append([])
+        ws.append(['System slack', results.get('system_slack')])
+        ws.append(['Total utilisation', results.get('cpu_utilization')])
+
+        # Number formatting
+        for row in ws.iter_rows(min_row=1, max_row=ws.max_row):
+            for cell in row:
+                if isinstance(cell.value, float):
+                    cell.number_format = '0.######'
+
         # Auto-adjust column widths
         for column in ws.columns:
             max_length = 0
             column_letter = column[0].column_letter
             for cell in column:
                 try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(str(cell.value))
-                except:
+                    val = "" if cell.value is None else str(cell.value)
+                    if len(val) > max_length:
+                        max_length = len(val)
+                except Exception:
                     pass
-            adjusted_width = min(max_length + 2, 50)
+            adjusted_width = min(max_length + 2, 60)
             ws.column_dimensions[column_letter].width = adjusted_width
-        
-        print(f"✓ Added sheet: {model_name}")
+
+        print(f"✓ Added sheet: {sheet_title}")
     
     return wb
 
@@ -399,7 +1126,9 @@ def create_standard_workbook(analysis_files):
 def create_experiment_workbook(results_by_model, config_data=None):
     """Create workbook for experiment results (k-factors as rows)."""
     wb = Workbook()
-    wb.remove(wb.active)
+    active_ws = wb.active
+    if active_ws is not None:
+        wb.remove(active_ws)
     
     # Check if any result has per-workload k-factors
     has_workload_factors = False
@@ -733,6 +1462,12 @@ def main():
         description='Convert MAST analysis results to Excel format'
     )
     parser.add_argument(
+        '--out-dir',
+        type=str,
+        default=None,
+        help='Directory containing analysis outputs (default: ./out). Reports are written under <out-dir>/reports/.',
+    )
+    parser.add_argument(
         '--output', '-o',
         type=str,
         default=None,
@@ -763,10 +1498,10 @@ def main():
     print("MAST Analysis Results to Excel Converter")
     print("="*80)
     
-    output_dir = Path(MAST_OUTPUT)
+    output_dir = Path(args.out_dir) if args.out_dir else Path(MAST_OUTPUT)
     if not output_dir.exists():
-        print(f"✗ Output directory '{MAST_OUTPUT}' not found!")
-        print("  Run execute_mast_analysis.sh first.")
+        print(f"✗ Output directory '{output_dir}' not found!")
+        print("  Run a baseline/experiment first to generate analysis outputs.")
         return 1
     
     # Find all analysis files (in subdirectories or root)
@@ -780,6 +1515,7 @@ def main():
     if args.experiment and args.experiment_type:
         # Map experiment type shortcuts to patterns
         exp_type = args.experiment_type.lower()
+        exp_name = f"Experiment type '{exp_type}'"
         if exp_type in ['i', '1']:
             # Experiment I: k-factor files (e.g., k1_analysis.txt, k5_analysis.txt)
             analysis_files = [f for f in analysis_files if f.stem.replace('_analysis', '').startswith('k')]
@@ -805,17 +1541,33 @@ def main():
         # Experiment mode: group by model type, organize by k-factor
         config_data = None
         if args.config:
-            import json
             with open(args.config, 'r') as f:
                 config_data = json.load(f)
         
         results_by_model = process_experiment_results(analysis_files, config_data)
         wb = create_experiment_workbook(results_by_model, config_data)
-        add_experiment_ii_summary_sheet(wb, results_by_model)
+        # Add reproducibility + summary sheets
+        add_metadata_sheet(wb, out_dir=output_dir, args=args, config_data=config_data)
+        add_failure_summary_sheet(wb, results_by_model, experiment_type=args.experiment_type)
+        add_comparison_summary_sheet(wb, results_by_model, experiment_type=args.experiment_type)
+        add_pairwise_comparison_sheets(wb, results_by_model, experiment_type=args.experiment_type)
+
+        exp_type = (args.experiment_type or '').lower()
+        if exp_type in ['i', '1']:
+            add_experiment_i_response_tables(wb, results_by_model)
+        elif exp_type in ['ii', '2']:
+            add_experiment_ii_breaking_snapshot_sheet(wb, results_by_model)
+        elif exp_type in ['iii', '3']:
+            add_experiment_iii_overhead_summary_sheet(wb, results_by_model)
+
+        # Experiment II has a dedicated summary sheet
+        if exp_type in ['ii', '2']:
+            add_experiment_ii_summary_sheet(wb, results_by_model)
         output_filename = args.output or 'experiment_results.xlsx'
     else:
         # Standard mode: one sheet per analysis file
         wb = create_standard_workbook(analysis_files)
+        add_metadata_sheet(wb, out_dir=output_dir, args=args)
         output_filename = args.output or 'mast_analysis_results.xlsx'
     
     # Save Excel file in reports subdirectory
