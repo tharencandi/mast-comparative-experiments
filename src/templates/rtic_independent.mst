@@ -1,11 +1,11 @@
 
--- rtic offset bases simplified operations.
--- cannot run new wcet experiments from this model alone
--- must re run WCET analysis.
+-- rtic independent base (simplified operations).
+-- NOTE: This model is generated from measured WCET values and is intended
+-- for schedulability experiments (classic_rm).
 
 Model (
-   Model_Name  => RTIC_application_offset_based_simplified,
-   Model_Date  => 2025-03-09);
+	Model_Name  => RTIC_application_independent_simplified,
+	Model_Date  => 2025-03-09);
 
 -- =============================================================================
 -- Processing Resources

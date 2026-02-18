@@ -1,8 +1,8 @@
 {
   "name": "Experiment III: Overhead Efficiency Comparison",
   "output": "experiment_iii_results.xlsx",
-  "initial_period": 0.05,
+  "initial_period": 0.005,
   "final_period": 0.001,
-  "step": 0.005,
-  "models": ["rtic_independent", "ada_independent"]
+  "step": 0.00001,
+  "models": ["rtic_independent", "ada_independent", "rtic_offset", "ada_offset"]
 }

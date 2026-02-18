@@ -31,6 +31,94 @@ def _find_slack_columns(ws) -> list[int]:
     return indices
 
 
+def _find_rmax_columns(ws) -> list[int]:
+    header = [cell.value for cell in ws[1]]
+    indices: list[int] = []
+    for i, v in enumerate(header):
+        if isinstance(v, str) and v.endswith('_r_max_s'):
+            indices.append(i)
+    return indices
+
+
+_RMAX_DEADLINE_RULES: list[tuple[str, float]] = [
+    # Order matters: more specific names first.
+    ('rp_transaction_standalone', 0.5),
+    ('rp_transaction', 0.5),
+    ('regular_on_call_chain', 2.3),
+    ('regular_alr_chain', 3.5),
+    ('ocp_transaction', 0.8),
+    ('alr_transaction', 1.0),
+    ('ees_transaction', 0.01),
+    ('interrupt_transaction', 0.01),
+]
+
+
+def _deadline_for_rmax_header(header_name: str) -> float | None:
+    """Return deadline for an R_max column header using transaction-name rules."""
+    name = header_name.lower()
+    if not name.endswith('_r_max_s'):
+        return None
+    for key, deadline in _RMAX_DEADLINE_RULES:
+        if key in name:
+            return deadline
+    return None
+
+
+def _min_sustainable_period_by_rmax(ws, *, x_col: str = 'period_s') -> float | None:
+    """Minimum period with all known R_max values within their transaction deadlines."""
+    header_map = _header_index(ws)
+    if x_col not in header_map:
+        return None
+    xi = header_map[x_col]
+
+    header = [cell.value for cell in ws[1]]
+    checked_cols: list[tuple[int, float]] = []
+    for i, v in enumerate(header):
+        if not isinstance(v, str):
+            continue
+        deadline = _deadline_for_rmax_header(v)
+        if deadline is not None:
+            checked_cols.append((i, deadline))
+
+    if not checked_cols:
+        return None
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    min_safe_period: float | None = None
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        period = to_float(row[xi])
+        if period is None:
+            continue
+
+        seen_any = False
+        is_safe = True
+        for idx, deadline in checked_cols:
+            rmax = to_float(row[idx])
+            if rmax is None:
+                continue
+            seen_any = True
+            if rmax > deadline:
+                is_safe = False
+                break
+
+        if seen_any and is_safe:
+            min_safe_period = period if min_safe_period is None else min(min_safe_period, period)
+
+    return min_safe_period
+
+
 def _first_failure_from_sheet(ws, *, sweep_col: str) -> float | None:
     """Return the first sweep value where any slack column < 0 (transaction slack columns)."""
     header_map = _header_index(ws)
@@ -141,11 +229,257 @@ def _min_slack_series(ws, *, x_col: str) -> tuple[list[float], list[float]]:
     return xs, mins
 
 
+def _max_rmax_series(ws, *, x_col: str) -> tuple[list[float], list[float]]:
+    """Return (x, max_rmax) where max_rmax is computed from *_r_max_s columns."""
+    header_map = _header_index(ws)
+    if x_col not in header_map:
+        return [], []
+    xi = header_map[x_col]
+    rmax_cols = _find_rmax_columns(ws)
+    if not rmax_cols:
+        return [], []
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    xs: list[float] = []
+    maxes: list[float] = []
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        x = to_float(row[xi])
+        if x is None:
+            continue
+        values: list[float] = []
+        for idx in rmax_cols:
+            v = to_float(row[idx])
+            if v is not None:
+                values.append(v)
+        if not values:
+            continue
+        xs.append(float(x))
+        maxes.append(max(values))
+    return xs, maxes
+
+
+def _max_rmax_categorical(ws, *, x_col: str) -> tuple[list[str], list[float]]:
+    """Return (labels, max_rmax) for categorical x (e.g., rounds)."""
+    header_map = _header_index(ws)
+    if x_col not in header_map:
+        return [], []
+    xi = header_map[x_col]
+    rmax_cols = _find_rmax_columns(ws)
+    if not rmax_cols:
+        return [], []
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    labels: list[str] = []
+    maxes: list[float] = []
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        x = row[xi]
+        label = str(x).strip() if x is not None else ''
+        if not label:
+            continue
+        values: list[float] = []
+        for idx in rmax_cols:
+            v = to_float(row[idx])
+            if v is not None:
+                values.append(v)
+        if not values:
+            continue
+        labels.append(label)
+        maxes.append(max(values))
+    return labels, maxes
+
+
+def _transaction_rmax_columns(ws, transaction_keys: list[str]) -> list[int]:
+    """Return column indices for *_r_max_s headers matching any transaction key."""
+    keys = [k.lower() for k in transaction_keys]
+    header = [cell.value for cell in ws[1]]
+    indices: list[int] = []
+    for i, v in enumerate(header):
+        if not isinstance(v, str):
+            continue
+        name = v.lower()
+        if not name.endswith('_r_max_s'):
+            continue
+        if any(k in name for k in keys):
+            indices.append(i)
+    return indices
+
+
+def _transaction_rmax_series(ws, *, x_col: str, transaction_keys: list[str]) -> tuple[list[float], list[float]]:
+    """Return (x, r_max) for one logical transaction selected by key aliases."""
+    header_map = _header_index(ws)
+    if x_col not in header_map:
+        return [], []
+    xi = header_map[x_col]
+    rmax_cols = _transaction_rmax_columns(ws, transaction_keys)
+    if not rmax_cols:
+        return [], []
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        x = to_float(row[xi])
+        if x is None:
+            continue
+        vals: list[float] = []
+        for idx in rmax_cols:
+            v = to_float(row[idx])
+            if v is not None:
+                vals.append(v)
+        if not vals:
+            continue
+        xs.append(float(x))
+        ys.append(max(vals))
+    return xs, ys
+
+
+def _transaction_rmax_categorical(ws, *, x_col: str, transaction_keys: list[str]) -> tuple[list[str], list[float]]:
+    """Return (labels, r_max) for categorical x (e.g. round) and transaction keys."""
+    header_map = _header_index(ws)
+    if x_col not in header_map:
+        return [], []
+    xi = header_map[x_col]
+    rmax_cols = _transaction_rmax_columns(ws, transaction_keys)
+    if not rmax_cols:
+        return [], []
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    labels: list[str] = []
+    ys: list[float] = []
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        x = row[xi]
+        label = str(x).strip() if x is not None else ''
+        if not label:
+            continue
+        vals: list[float] = []
+        for idx in rmax_cols:
+            v = to_float(row[idx])
+            if v is not None:
+                vals.append(v)
+        if not vals:
+            continue
+        labels.append(label)
+        ys.append(max(vals))
+    return labels, ys
+
+
 def _align_by_x(xs_a, ys_a, xs_b, ys_b, *, round_to: int = 6):
     a = {round(x, round_to): y for x, y in zip(xs_a, ys_a)}
     b = {round(x, round_to): y for x, y in zip(xs_b, ys_b)}
     keys = sorted(set(a.keys()) & set(b.keys()))
     return [k for k in keys], [a[k] for k in keys], [b[k] for k in keys]
+
+
+def _max_safe_utilization_from_sheet(ws, *, sweep_col: str, util_col: str = 'cpu_utilization_%') -> tuple[float | None, float | None, float | None]:
+    """Return (max_safe_util, util_at_first_fail, first_fail_sweep)."""
+    header_map = _header_index(ws)
+    if sweep_col not in header_map or util_col not in header_map:
+        return None, None, None
+
+    sweep_idx = header_map[sweep_col]
+    util_idx = header_map[util_col]
+    slack_cols = _find_slack_columns(ws)
+    if not slack_cols:
+        return None, None, None
+
+    def to_float(value):
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            text = value.strip().rstrip('%')
+            try:
+                return float(text)
+            except ValueError:
+                return None
+        return None
+
+    max_safe = None
+    util_at_fail = None
+    fail_sweep = None
+
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        sweep = to_float(row[sweep_idx]) if isinstance(row[sweep_idx], (int, float, str)) else None
+        util = to_float(row[util_idx])
+        slacks = []
+        for idx in slack_cols:
+            s = to_float(row[idx])
+            if s is not None:
+                slacks.append(s)
+        if util is None or not slacks:
+            continue
+
+        if min(slacks) >= 0:
+            max_safe = util if max_safe is None else max(max_safe, util)
+        else:
+            util_at_fail = util
+            fail_sweep = sweep
+            break
+
+    return max_safe, util_at_fail, fail_sweep
+
+
+def _linear_regression_slope(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) < 2 or len(xs) != len(ys):
+        return None
+    n = float(len(xs))
+    sx = sum(xs)
+    sy = sum(ys)
+    sxx = sum(x * x for x in xs)
+    sxy = sum(x * y for x, y in zip(xs, ys))
+    denom = n * sxx - sx * sx
+    if denom == 0:
+        return None
+    return (n * sxy - sx * sy) / denom
 
 
 def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
@@ -189,60 +523,251 @@ def generate_graphs(excel_file: Path, out_dir: Path, models: list[str]) -> None:
     wb = load_workbook(excel_file)
 
     # =========================================================================
-    # Graph 1: System-level slack comparison across all models
+    # Graph 1-2: System-level slack comparison split by model family
     # =========================================================================
-    print(f"\nGenerating system-level comparison graph...")
+    print(f"\nGenerating system-level comparison graphs (independent/offset)...")
 
-    plt.figure(figsize=(14, 8))
+    model_pairs = [
+        ('independent', ['rtic_independent', 'ada_independent']),
+        ('offset', ['rtic_offset', 'ada_offset']),
+    ]
 
-    all_model_data = {}
-    for sheet_name in wb.sheetnames:
-        if sheet_name not in models:
+    for family, family_models in model_pairs:
+        available_models = [m for m in family_models if m in wb.sheetnames and m in models]
+        if not available_models:
             continue
 
-        ws = wb[sheet_name]
+        series_data: dict[str, tuple[list[float], list[float]]] = {}
 
-        header_map = _header_index(ws)
-        if not _require_columns(header_map, ['k_factor', 'system_slack_%'], sheet=sheet_name):
-            continue
+        for sheet_name in available_models:
+            ws = wb[sheet_name]
 
-        k_idx = header_map['k_factor']
-        sys_idx = header_map['system_slack_%']
-
-        k_factors = []
-        system_slacks = []
-
-        for row in ws.iter_rows(min_row=2, values_only=True):
-            k_val = to_float(row[k_idx])
-            if k_val is None:
+            header_map = _header_index(ws)
+            if not _require_columns(header_map, ['k_factor', 'system_slack_%'], sheet=sheet_name):
                 continue
-            k_factors.append(k_val)
-            slack_val = to_float(row[sys_idx])
-            system_slacks.append(float(slack_val) if slack_val is not None else 0)
 
-        all_model_data[sheet_name] = {
-            'k_factors': k_factors,
-            'system_slacks': system_slacks
-        }
+            k_idx = header_map['k_factor']
+            sys_idx = header_map['system_slack_%']
 
-        plt.plot(k_factors, system_slacks, marker='o', linewidth=2.5,
-                markersize=8, label=sheet_name)
+            k_factors = []
+            system_slacks = []
 
-    # Add reference lines
-    plt.axhline(y=0, color='red', linestyle='--', linewidth=2, label='Deadline (0% slack)')
-    plt.axhline(y=10, color='orange', linestyle=':', linewidth=1.5, label='Low margin (10% slack)')
+            for row in ws.iter_rows(min_row=2, values_only=True):
+                k_val = to_float(row[k_idx])
+                if k_val is None:
+                    continue
+                k_factors.append(k_val)
+                slack_val = to_float(row[sys_idx])
+                slack = float(slack_val) if slack_val is not None else 0
+                system_slacks.append(slack)
 
-    plt.xlabel('K-Factor (WCET Scaling)', fontsize=12, fontweight='bold')
-    plt.ylabel('System Slack (%)', fontsize=12, fontweight='bold')
-    plt.title('System-Level Schedulability: All Models Comparison', fontsize=14, fontweight='bold')
-    plt.legend(fontsize=11, loc='best')
-    plt.grid(True, alpha=0.4, linestyle='-', linewidth=0.5)
-    plt.tight_layout()
+            series_data[sheet_name] = (k_factors, system_slacks)
 
-    graph_file = graphs_dir / 'system_slack_comparison.png'
-    plt.savefig(graph_file, dpi=300, bbox_inches='tight')
-    plt.close()
-    print(f"✓ Saved: system_slack_comparison.png")
+        if not series_data:
+            continue
+
+        fig, (ax_main, ax_delta) = plt.subplots(
+            2, 1, figsize=(12, 9), sharex=True,
+            gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.08}
+        )
+
+        markers = {'rtic_independent': 'o', 'ada_independent': 's', 'rtic_offset': 'o', 'ada_offset': 's'}
+        linestyles = {'rtic_independent': '-', 'ada_independent': '--', 'rtic_offset': '-', 'ada_offset': '--'}
+
+        for sheet_name in available_models:
+            if sheet_name not in series_data:
+                continue
+            k_factors, system_slacks = series_data[sheet_name]
+            ax_main.plot(
+                k_factors,
+                system_slacks,
+                marker=markers.get(sheet_name, 'o'),
+                linestyle=linestyles.get(sheet_name, '-'),
+                linewidth=2.5,
+                markersize=7,
+                label=sheet_name,
+            )
+
+        ax_main.axhline(y=0, color='red', linestyle='--', linewidth=2, label='Deadline (0% slack)')
+        ax_main.axhline(y=10, color='orange', linestyle=':', linewidth=1.5, label='Low margin (10% slack)')
+        ax_main.set_ylabel('System Slack (%)', fontsize=12, fontweight='bold')
+        ax_main.set_title(f'System-Level Schedulability: {family.capitalize()} Models', fontsize=14, fontweight='bold')
+        ax_main.legend(fontsize=11, loc='best')
+        ax_main.grid(True, alpha=0.4, linestyle='-', linewidth=0.5)
+
+        rtic_name = f'rtic_{family}'
+        ada_name = f'ada_{family}'
+        if rtic_name in series_data and ada_name in series_data:
+            xs_r, ys_r = series_data[rtic_name]
+            xs_a, ys_a = series_data[ada_name]
+            ks, rtic_y, ada_y = _align_by_x(xs_r, ys_r, xs_a, ys_a)
+            if ks:
+                delta = [r - a for r, a in zip(rtic_y, ada_y)]
+                ax_delta.plot(ks, delta, marker='d', color='purple', linewidth=2.0, markersize=5,
+                              label='Δ RTIC − Ada')
+                ax_delta.axhline(y=0, color='black', linewidth=1)
+                ax_delta.grid(True, alpha=0.3)
+                ax_delta.legend(fontsize=10, loc='best')
+
+        ax_delta.set_xlabel('K-Factor (WCET Scaling)', fontsize=12, fontweight='bold')
+        ax_delta.set_ylabel('Δ Slack (%)', fontsize=11, fontweight='bold')
+
+        # Inset zoom around the decision region near deadline crossing.
+        # This avoids log scaling while still making overlapping curves readable.
+        inset = ax_main.inset_axes([0.08, 0.08, 0.38, 0.34])
+        for sheet_name in available_models:
+            if sheet_name not in series_data:
+                continue
+            k_factors, system_slacks = series_data[sheet_name]
+            inset.plot(
+                k_factors,
+                system_slacks,
+                marker=markers.get(sheet_name, 'o'),
+                linestyle=linestyles.get(sheet_name, '-'),
+                linewidth=1.8,
+                markersize=4,
+            )
+        inset.axhline(y=0, color='red', linestyle='--', linewidth=1.2)
+        inset.axhline(y=10, color='orange', linestyle=':', linewidth=1.0)
+        inset.set_ylim(-5, 25)
+
+        threshold_xs: list[float] = []
+        for _, (xs, ys) in series_data.items():
+            for x, y in zip(xs, ys):
+                if y <= 25:
+                    threshold_xs.append(x)
+        if threshold_xs:
+            start_k = max(min(threshold_xs) - 2, min(min(xs) for xs, _ in series_data.values()))
+            end_k = max(max(xs) for xs, _ in series_data.values())
+            inset.set_xlim(start_k, end_k)
+
+        inset.set_title('Zoom: -5% to 25%', fontsize=9)
+        inset.grid(True, alpha=0.3)
+
+        # Do not use tight_layout with inset axes (it triggers a Matplotlib warning).
+        fig.subplots_adjust(top=0.94, bottom=0.08, left=0.08, right=0.98, hspace=0.08)
+
+        graph_name = f'system_slack_comparison_{family}.png'
+        graph_file = graphs_dir / graph_name
+        plt.savefig(graph_file, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: {graph_name}")
+
+    # =========================================================================
+    # Graph 1b-2b: RP max response-time comparison split by model family
+    # =========================================================================
+    print(f"\nGenerating RP max response-time comparison graphs (independent/offset)...")
+
+    for family, family_models in model_pairs:
+        available_models = [m for m in family_models if m in wb.sheetnames and m in models]
+        if not available_models:
+            continue
+
+        series_data: dict[str, tuple[list[float], list[float]]] = {}
+        rp_keys = ['rp_transaction', 'rp_transaction_standalone']
+        for sheet_name in available_models:
+            ws = wb[sheet_name]
+            xs, ys = _transaction_rmax_series(ws, x_col='k_factor', transaction_keys=rp_keys)
+            if xs and ys:
+                series_data[sheet_name] = (xs, ys)
+
+        if not series_data:
+            continue
+
+        fig, (ax_main, ax_delta) = plt.subplots(
+            2, 1, figsize=(12, 8), sharex=True,
+            gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.08}
+        )
+
+        markers = {'rtic_independent': 'o', 'ada_independent': 's', 'rtic_offset': 'o', 'ada_offset': 's'}
+        linestyles = {'rtic_independent': '-', 'ada_independent': '--', 'rtic_offset': '-', 'ada_offset': '--'}
+
+        for sheet_name in available_models:
+            if sheet_name not in series_data:
+                continue
+            xs, ys = series_data[sheet_name]
+            ax_main.plot(
+                xs,
+                ys,
+                marker=markers.get(sheet_name, 'o'),
+                linestyle=linestyles.get(sheet_name, '-'),
+                linewidth=2.5,
+                markersize=7,
+                label=sheet_name,
+            )
+
+        ax_main.set_ylabel('RP max response time (s)', fontsize=12, fontweight='bold')
+        ax_main.set_title(f'RP max response-time comparison: {family.capitalize()} Models', fontsize=14, fontweight='bold')
+        ax_main.legend(fontsize=11, loc='best')
+        ax_main.grid(True, alpha=0.4, linestyle='-', linewidth=0.5)
+
+        rtic_name = f'rtic_{family}'
+        ada_name = f'ada_{family}'
+        if rtic_name in series_data and ada_name in series_data:
+            xs_r, ys_r = series_data[rtic_name]
+            xs_a, ys_a = series_data[ada_name]
+            ks, rtic_y, ada_y = _align_by_x(xs_r, ys_r, xs_a, ys_a)
+            if ks:
+                delta = [r - a for r, a in zip(rtic_y, ada_y)]
+                ax_delta.plot(ks, delta, marker='d', color='purple', linewidth=2.0, markersize=5,
+                              label='Δ RTIC − Ada')
+                ax_delta.axhline(y=0, color='black', linewidth=1)
+                ax_delta.grid(True, alpha=0.3)
+                ax_delta.legend(fontsize=10, loc='best')
+
+        ax_delta.set_xlabel('K-Factor (WCET Scaling)', fontsize=12, fontweight='bold')
+        ax_delta.set_ylabel('Δ RP response time (s)', fontsize=11, fontweight='bold')
+
+        fig.subplots_adjust(top=0.94, bottom=0.09, left=0.08, right=0.98, hspace=0.08)
+
+        graph_name = f'rp_max_response_time_comparison_{family}.png'
+        graph_file = graphs_dir / graph_name
+        plt.savefig(graph_file, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: {graph_name}")
+
+    # =========================================================================
+    # FINAL Graphs: Per-transaction multigraph (RP/OCP/ALR), split by family
+    # =========================================================================
+    print(f"\nGenerating final per-transaction response-time multigraphs (independent/offset)...")
+
+    for family in ['independent', 'offset']:
+        rtic_sheet = f'rtic_{family}'
+        ada_sheet = f'ada_{family}'
+        if rtic_sheet not in wb.sheetnames or ada_sheet not in wb.sheetnames:
+            continue
+        if rtic_sheet not in models or ada_sheet not in models:
+            continue
+
+        tx_defs = [
+            ('RP', ['rp_transaction', 'rp_transaction_standalone']),
+            ('OCP', ['ocp_transaction']),
+            ('ALR', ['alr_transaction']),
+        ]
+
+        fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
+        for ax, (tx_name, keys) in zip(axes, tx_defs):
+            xs_r, ys_r = _transaction_rmax_series(wb[rtic_sheet], x_col='k_factor', transaction_keys=keys)
+            xs_a, ys_a = _transaction_rmax_series(wb[ada_sheet], x_col='k_factor', transaction_keys=keys)
+
+            if xs_r and ys_r:
+                ax.plot(xs_r, ys_r, marker='o', linewidth=2.2, markersize=6, label=rtic_sheet)
+            if xs_a and ys_a:
+                ax.plot(xs_a, ys_a, marker='s', linestyle='--', linewidth=2.2, markersize=6, label=ada_sheet)
+
+            ax.set_ylabel(f'{tx_name} response (s)', fontsize=11, fontweight='bold')
+            ax.set_title(f'{tx_name} response-time comparison ({family})', fontsize=12, fontweight='bold')
+            ax.grid(True, alpha=0.35)
+            ax.legend(fontsize=9, loc='best')
+
+        axes[-1].set_xlabel('K-Factor (WCET Scaling)', fontsize=12, fontweight='bold')
+        fig.suptitle(f'Experiment I (Final): RP/OCP/ALR response-time multigraph ({family})', fontsize=14, fontweight='bold')
+        fig.subplots_adjust(top=0.92, bottom=0.08, left=0.08, right=0.98, hspace=0.30)
+
+        graph_name = f'experiment_i_transaction_response_multigraph_{family}.png'
+        plt.savefig(graphs_dir / graph_name, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: {graph_name}")
 
     # =========================================================================
     # Graph 2: CPU Metrics Comparison (Utilization and CPU Slack)
@@ -796,6 +1321,209 @@ def generate_comparative_graphs_experiment_iii(excel_file: Path, out_dir: Path) 
     wb.close()
 
 
+def generate_graphs_experiment_ii(excel_file: Path, out_dir: Path, models: list[str] | None = None) -> None:
+    """Generate RP max response-time comparison graphs for Experiment II (round-based sweep)."""
+    if not excel_file.exists():
+        print(f"✗ Excel file not found: {excel_file}")
+        return
+
+    try:
+        from openpyxl import load_workbook  # type: ignore
+    except ImportError:
+        print("✗ Missing dependency: openpyxl (required for graph generation)")
+        return
+
+    try:
+        from matplotlib import pyplot as plt  # type: ignore
+    except ImportError:
+        print("✗ Missing dependency: matplotlib (required for graph generation)")
+        return
+
+    if models is None:
+        models = ['rtic_independent', 'ada_independent', 'rtic_offset', 'ada_offset']
+
+    graphs_dir = out_dir / 'reports' / 'graphs'
+    graphs_dir.mkdir(parents=True, exist_ok=True)
+
+    wb = load_workbook(excel_file)
+
+    print(f"\nGenerating Experiment II RP max response-time comparison graphs...")
+
+    model_pairs = [
+        ('independent', ['rtic_independent', 'ada_independent']),
+        ('offset', ['rtic_offset', 'ada_offset']),
+    ]
+
+    # Grouped bar chart: max CPU utilization reached before first deadline miss
+    labels = []
+    rtic_safe_utils = []
+    ada_safe_utils = []
+    for family, family_models in model_pairs:
+        rtic_name = f'rtic_{family}'
+        ada_name = f'ada_{family}'
+        if rtic_name not in wb.sheetnames or ada_name not in wb.sheetnames:
+            continue
+
+        rtic_safe, _, _ = _max_safe_utilization_from_sheet(wb[rtic_name], sweep_col='round')
+        ada_safe, _, _ = _max_safe_utilization_from_sheet(wb[ada_name], sweep_col='round')
+
+        labels.append(family)
+        rtic_safe_utils.append(rtic_safe if rtic_safe is not None else 0.0)
+        ada_safe_utils.append(ada_safe if ada_safe is not None else 0.0)
+
+    if labels:
+        x = list(range(len(labels)))
+        width = 0.35
+        plt.figure(figsize=(10, 5))
+        plt.bar([i - width / 2 for i in x], rtic_safe_utils, width, label='RTIC')
+        plt.bar([i + width / 2 for i in x], ada_safe_utils, width, label='Ada')
+        plt.xticks(x, labels)
+        plt.ylabel('Max sustainable CPU utilization before miss (%)')
+        plt.title('Experiment II: Breaking point CPU utilization')
+        plt.ylim(bottom=0)
+        plt.grid(True, axis='y', alpha=0.25)
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(graphs_dir / 'experiment_ii_breaking_utilization.png', dpi=300, bbox_inches='tight')
+        plt.close()
+        print("✓ Saved: experiment_ii_breaking_utilization.png")
+
+    for family, family_models in model_pairs:
+        available_models = [m for m in family_models if m in wb.sheetnames and m in models]
+        if not available_models:
+            continue
+
+        series_data: dict[str, tuple[list[str], list[float]]] = {}
+        rp_keys = ['rp_transaction', 'rp_transaction_standalone']
+        for sheet_name in available_models:
+            ws = wb[sheet_name]
+            labels, ys = _transaction_rmax_categorical(ws, x_col='round', transaction_keys=rp_keys)
+            if labels and ys:
+                series_data[sheet_name] = (labels, ys)
+
+        if not series_data:
+            continue
+
+        fig, (ax_main, ax_delta) = plt.subplots(
+            2, 1, figsize=(13, 8), sharex=True,
+            gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.08}
+        )
+
+        markers = {'rtic_independent': 'o', 'ada_independent': 's', 'rtic_offset': 'o', 'ada_offset': 's'}
+        linestyles = {'rtic_independent': '-', 'ada_independent': '--', 'rtic_offset': '-', 'ada_offset': '--'}
+
+        all_labels: list[str] = []
+        for labels, _ in series_data.values():
+            for lbl in labels:
+                if lbl not in all_labels:
+                    all_labels.append(lbl)
+
+        label_to_idx = {label: i for i, label in enumerate(all_labels)}
+
+        for sheet_name in available_models:
+            if sheet_name not in series_data:
+                continue
+            labels, ys = series_data[sheet_name]
+            xs = [label_to_idx[lbl] for lbl in labels if lbl in label_to_idx]
+            ax_main.plot(
+                xs,
+                ys,
+                marker=markers.get(sheet_name, 'o'),
+                linestyle=linestyles.get(sheet_name, '-'),
+                linewidth=2.5,
+                markersize=7,
+                label=sheet_name,
+            )
+
+        ax_main.set_ylabel('RP max response time (s)', fontsize=12, fontweight='bold')
+        ax_main.set_title(f'Experiment II: RP max response-time comparison ({family})', fontsize=14, fontweight='bold')
+        ax_main.legend(fontsize=11, loc='best')
+        ax_main.grid(True, alpha=0.4, linestyle='-', linewidth=0.5)
+
+        rtic_name = f'rtic_{family}'
+        ada_name = f'ada_{family}'
+        if rtic_name in series_data and ada_name in series_data:
+            labels_r, ys_r = series_data[rtic_name]
+            labels_a, ys_a = series_data[ada_name]
+            map_r = {k: v for k, v in zip(labels_r, ys_r)}
+            map_a = {k: v for k, v in zip(labels_a, ys_a)}
+            common = [lbl for lbl in all_labels if lbl in map_r and lbl in map_a]
+            if common:
+                xs = [label_to_idx[lbl] for lbl in common]
+                delta = [map_r[lbl] - map_a[lbl] for lbl in common]
+                ax_delta.plot(xs, delta, marker='d', color='purple', linewidth=2.0, markersize=5,
+                              label='Δ RTIC − Ada')
+                ax_delta.axhline(y=0, color='black', linewidth=1)
+                ax_delta.grid(True, alpha=0.3)
+                ax_delta.legend(fontsize=10, loc='best')
+
+        tick_positions = list(range(len(all_labels)))
+        ax_delta.set_xticks(tick_positions)
+        ax_delta.set_xticklabels(all_labels, rotation=35, ha='right')
+        ax_delta.set_xlabel('Round', fontsize=12, fontweight='bold')
+        ax_delta.set_ylabel('Δ RP response time (s)', fontsize=11, fontweight='bold')
+
+        fig.subplots_adjust(top=0.94, bottom=0.18, left=0.08, right=0.98, hspace=0.08)
+
+        graph_file = graphs_dir / f'experiment_ii_rp_max_response_time_comparison_{family}.png'
+        plt.savefig(graph_file, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: experiment_ii_rp_max_response_time_comparison_{family}.png")
+
+    # FINAL Graphs: Per-transaction multigraph (RP/OCP/ALR), split by family
+    print(f"\nGenerating final per-transaction response-time multigraphs (Experiment II)...")
+    for family in ['independent', 'offset']:
+        rtic_sheet = f'rtic_{family}'
+        ada_sheet = f'ada_{family}'
+        if rtic_sheet not in wb.sheetnames or ada_sheet not in wb.sheetnames:
+            continue
+
+        tx_defs = [
+            ('RP', ['rp_transaction', 'rp_transaction_standalone']),
+            ('OCP', ['ocp_transaction']),
+            ('ALR', ['alr_transaction']),
+        ]
+
+        fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
+
+        for ax, (tx_name, keys) in zip(axes, tx_defs):
+            labels_r, ys_r = _transaction_rmax_categorical(wb[rtic_sheet], x_col='round', transaction_keys=keys)
+            labels_a, ys_a = _transaction_rmax_categorical(wb[ada_sheet], x_col='round', transaction_keys=keys)
+
+            all_labels: list[str] = []
+            for lbl in labels_r + labels_a:
+                if lbl not in all_labels:
+                    all_labels.append(lbl)
+            idx = {label: i for i, label in enumerate(all_labels)}
+
+            xr = [idx[lbl] for lbl in labels_r if lbl in idx]
+            xa = [idx[lbl] for lbl in labels_a if lbl in idx]
+
+            if xr and ys_r:
+                ax.plot(xr, ys_r, marker='o', linewidth=2.2, markersize=6, label=rtic_sheet)
+            if xa and ys_a:
+                ax.plot(xa, ys_a, marker='s', linestyle='--', linewidth=2.2, markersize=6, label=ada_sheet)
+
+            ax.set_ylabel(f'{tx_name} response (s)', fontsize=11, fontweight='bold')
+            ax.set_title(f'{tx_name} response-time comparison ({family})', fontsize=12, fontweight='bold')
+            ax.grid(True, alpha=0.35)
+            ax.legend(fontsize=9, loc='best')
+
+            axes[-1].set_xticks(list(range(len(all_labels))))
+            axes[-1].set_xticklabels(all_labels, rotation=35, ha='right')
+
+        axes[-1].set_xlabel('Round', fontsize=12, fontweight='bold')
+        fig.suptitle(f'Experiment II (Final): RP/OCP/ALR response-time multigraph ({family})', fontsize=14, fontweight='bold')
+        fig.subplots_adjust(top=0.92, bottom=0.14, left=0.08, right=0.98, hspace=0.30)
+
+        graph_name = f'experiment_ii_transaction_response_multigraph_{family}.png'
+        plt.savefig(graphs_dir / graph_name, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: {graph_name}")
+
+    wb.close()
+
+
 def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list[str]) -> None:
     """Generate specialized graphs for Experiment III."""
     if not excel_file.exists():
@@ -891,6 +1619,300 @@ def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list
     plt.savefig(graph_file, dpi=300, bbox_inches='tight')
     plt.close()
     print(f"✓ Saved: experiment_iii_period_vs_slack.png")
+
+    # =========================================================================
+    # Graph 1b-2b: Transaction slack vs frequency (per transaction, per family, with delta panels)
+    # =========================================================================
+    print(f"\nGenerating: experiment_iii_transaction_slack_vs_frequency_[independent|offset].png")
+
+    family_pairs = [
+        ('independent', ['rtic_independent', 'ada_independent']),
+        ('offset', ['rtic_offset', 'ada_offset']),
+    ]
+
+    tx_defs = [
+        ('RP', ['rp_transaction', 'rp_transaction_standalone', 'rpo']),
+        ('OCP', ['ocp_transaction', 'on_call', 'ocpo']),
+        ('ALR', ['alr_transaction', 'regular_alr_chain', 'alro']),
+    ]
+
+    for family, family_models in family_pairs:
+        available_models = [m for m in family_models if m in wb.sheetnames and m in models]
+        if not available_models:
+            continue
+
+        # Helper to extract slack series for a specific transaction.
+        def _transaction_slack_series(ws, x_col: str, transaction_keys: list[str]) -> tuple[list[float], list[float]]:
+            """Extract x and slack for a specific transaction."""
+            header_map = _header_index(ws)
+            if x_col not in header_map:
+                return [], []
+            x_idx = header_map[x_col]
+            
+            # Find column indices for matching transaction keys.
+            keys = [k.lower() for k in transaction_keys]
+            slack_cols = {}
+            for key in header_map:
+                if key.endswith('_slack_%'):
+                    tx_name = key.replace('_slack_%', '')
+                    if any(k in tx_name for k in keys):
+                        slack_cols[tx_name] = header_map[key]
+            
+            if not slack_cols:
+                return [], []
+            
+            xs, slacks = [], []
+            for row in ws.iter_rows(min_row=2, values_only=True):
+                x_val = to_float(row[x_idx])
+                if x_val is None:
+                    continue
+                
+                # Collect slack values for matching transactions.
+                tx_slacks = []
+                for col_idx in slack_cols.values():
+                    slack_val = to_float(row[col_idx])
+                    if slack_val is not None:
+                        tx_slacks.append(slack_val)
+                
+                if tx_slacks:
+                    xs.append(x_val)
+                    slacks.append(min(tx_slacks))  # Use minimum slack across transaction variants.
+            
+            return xs, slacks
+
+        fig, axes = plt.subplots(3, 2, figsize=(14, 11), sharex='col', gridspec_kw={'wspace': 0.25, 'hspace': 0.35})
+
+        for i, (tx_name, tx_keys) in enumerate(tx_defs):
+            ax_main = axes[i][0]
+            ax_delta = axes[i][1]
+
+            rtic_name = f'rtic_{family}'
+            ada_name = f'ada_{family}'
+
+            # Get slack data for RTIC and Ada.
+            ps_r, slacks_r = [], []
+            ps_a, slacks_a = [], []
+            
+            if rtic_name in available_models:
+                ps_r, slacks_r = _transaction_slack_series(wb[rtic_name], x_col='period_s', transaction_keys=tx_keys)
+            if ada_name in available_models:
+                ps_a, slacks_a = _transaction_slack_series(wb[ada_name], x_col='period_s', transaction_keys=tx_keys)
+
+            # Convert to frequencies.
+            freqs_r = [1.0 / p for p in ps_r if p != 0]
+            freqs_a = [1.0 / p for p in ps_a if p != 0]
+            slacks_r = slacks_r[:len(freqs_r)]
+            slacks_a = slacks_a[:len(freqs_a)]
+
+            # Plot main slack vs frequency.
+            main_has_data = False
+            if freqs_r and slacks_r:
+                safe_x = [x for x, y in zip(freqs_r, slacks_r) if y >= 0]
+                safe_y = [y for x, y in zip(freqs_r, slacks_r) if y >= 0]
+                slope_r = _linear_regression_slope(safe_x, safe_y)
+                slope_txt = f" (slope={slope_r:.3f})" if slope_r is not None else ""
+                ax_main.plot(freqs_r, slacks_r, marker='o', linewidth=2.0, markersize=5, label=f'{rtic_name}{slope_txt}')
+                main_has_data = True
+
+            if freqs_a and slacks_a:
+                safe_x = [x for x, y in zip(freqs_a, slacks_a) if y >= 0]
+                safe_y = [y for x, y in zip(freqs_a, slacks_a) if y >= 0]
+                slope_a = _linear_regression_slope(safe_x, safe_y)
+                slope_txt = f" (slope={slope_a:.3f})" if slope_a is not None else ""
+                ax_main.plot(freqs_a, slacks_a, marker='s', linestyle='--', linewidth=2.0, markersize=5, label=f'{ada_name}{slope_txt}')
+                main_has_data = True
+
+            ax_main.axhline(y=0, color='red', linestyle='--', linewidth=1.5, alpha=0.7)
+            ax_main.set_xscale('log')
+            ax_main.set_ylabel(f'{tx_name} Slack (%)', fontsize=10, fontweight='bold')
+            ax_main.set_title(f'{tx_name}: Slack vs Frequency', fontsize=11, fontweight='bold')
+            ax_main.grid(True, alpha=0.35)
+            if main_has_data:
+                ax_main.legend(fontsize=8, loc='best')
+            else:
+                ax_main.text(0.5, 0.5, 'No matching slack data', transform=ax_main.transAxes,
+                             ha='center', va='center', fontsize=9, alpha=0.75)
+
+            # Compute and plot delta (RTIC - Ada).
+            delta_has_data = False
+            if ps_r and ps_a and slacks_r and slacks_a:
+                # Align by period.
+                ks, aligned_r, aligned_a = _align_by_x(ps_r, slacks_r, ps_a, slacks_a)
+                if ks:
+                    freqs_k = [1.0 / p for p in ks if p != 0]
+                    delta = [r - a for r, a in zip(aligned_r, aligned_a)]
+                    delta = delta[:len(freqs_k)]
+
+                    ax_delta.plot(freqs_k, delta, marker='d', color='purple', linewidth=1.8, markersize=4, label='Δ (RTIC − Ada)')
+                    delta_has_data = True
+
+                    # Annotate max delta.
+                    if delta:
+                        max_delta = max(abs(d) for d in delta)
+                        ax_delta.text(0.98, 0.95, f'Max |Δ|: {max_delta:.2f}%', transform=ax_delta.transAxes,
+                                     fontsize=9, fontweight='bold', verticalalignment='top', horizontalalignment='right',
+                                     bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.65))
+
+            ax_delta.axhline(y=0, color='black', linewidth=1)
+            ax_delta.set_xscale('log')
+            ax_delta.set_ylabel(f'Δ {tx_name} Slack (%)', fontsize=10, fontweight='bold')
+            ax_delta.set_title(f'{tx_name}: Delta (RTIC − Ada)', fontsize=11, fontweight='bold')
+            ax_delta.grid(True, alpha=0.35)
+            if delta_has_data:
+                ax_delta.legend(fontsize=8, loc='upper left')
+            else:
+                ax_delta.text(0.5, 0.5, 'No aligned data for Δ', transform=ax_delta.transAxes,
+                              ha='center', va='center', fontsize=9, alpha=0.75)
+
+        axes[-1][0].set_xlabel('System Frequency (Hz)', fontsize=11, fontweight='bold')
+        axes[-1][1].set_xlabel('System Frequency (Hz)', fontsize=11, fontweight='bold')
+        fig.suptitle(f'Experiment III: Transaction Slack vs Frequency + Delta ({family})', fontsize=14, fontweight='bold')
+        fig.subplots_adjust(top=0.93, bottom=0.07, left=0.08, right=0.98)
+
+        graph_file = graphs_dir / f'experiment_iii_transaction_slack_vs_frequency_{family}.png'
+        plt.savefig(graph_file, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: experiment_iii_transaction_slack_vs_frequency_{family}.png")
+
+    # =========================================================================
+    # Graph 1b-2b: RP max response-time comparison split by model family
+    # =========================================================================
+    print(f"\nGenerating: experiment_iii_rp_max_response_time_comparison_[independent|offset].png")
+
+    model_pairs = [
+        ('independent', ['rtic_independent', 'ada_independent']),
+        ('offset', ['rtic_offset', 'ada_offset']),
+    ]
+
+    for family, family_models in model_pairs:
+        available_models = [m for m in family_models if m in wb.sheetnames and m in models]
+        if not available_models:
+            continue
+
+        series_data: dict[str, tuple[list[float], list[float]]] = {}
+        rp_keys = ['rp_transaction', 'rp_transaction_standalone']
+        for sheet_name in available_models:
+            ws = wb[sheet_name]
+            xs, ys = _transaction_rmax_series(ws, x_col='period_s', transaction_keys=rp_keys)
+            if xs and ys:
+                series_data[sheet_name] = (xs, ys)
+
+        if not series_data:
+            continue
+
+        fig, (ax_main, ax_delta) = plt.subplots(
+            2, 1, figsize=(12, 8), sharex=True,
+            gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.08}
+        )
+
+        markers = {'rtic_independent': 'o', 'ada_independent': 's', 'rtic_offset': 'o', 'ada_offset': 's'}
+        linestyles = {'rtic_independent': '-', 'ada_independent': '--', 'rtic_offset': '-', 'ada_offset': '--'}
+
+        for sheet_name in available_models:
+            if sheet_name not in series_data:
+                continue
+            xs, ys = series_data[sheet_name]
+            ax_main.plot(
+                xs,
+                ys,
+                marker=markers.get(sheet_name, 'o'),
+                linestyle=linestyles.get(sheet_name, '-'),
+                linewidth=2.5,
+                markersize=7,
+                label=sheet_name,
+            )
+
+        ax_main.set_xscale('log')
+        ax_main.set_ylabel('RP max response time (s)', fontsize=12, fontweight='bold')
+        ax_main.set_title(f'Experiment III: RP max response-time comparison ({family})', fontsize=14, fontweight='bold')
+        ax_main.legend(fontsize=11, loc='best')
+        ax_main.grid(True, alpha=0.4, linestyle='-', linewidth=0.5)
+
+        rtic_name = f'rtic_{family}'
+        ada_name = f'ada_{family}'
+        if rtic_name in series_data and ada_name in series_data:
+            xs_r, ys_r = series_data[rtic_name]
+            xs_a, ys_a = series_data[ada_name]
+            ps, rtic_y, ada_y = _align_by_x(xs_r, ys_r, xs_a, ys_a)
+            if ps:
+                delta = [r - a for r, a in zip(rtic_y, ada_y)]
+                ax_delta.plot(ps, delta, marker='d', color='purple', linewidth=2.0, markersize=5,
+                              label='Δ RTIC − Ada')
+                ax_delta.axhline(y=0, color='black', linewidth=1)
+                ax_delta.set_xscale('log')
+                ax_delta.grid(True, alpha=0.3)
+                ax_delta.legend(fontsize=10, loc='best')
+
+        ax_delta.set_xlabel('Period (seconds)', fontsize=12, fontweight='bold')
+        ax_delta.set_ylabel('Δ RP response time (s)', fontsize=11, fontweight='bold')
+
+        fig.subplots_adjust(top=0.94, bottom=0.09, left=0.08, right=0.98, hspace=0.08)
+
+        graph_file = graphs_dir / f'experiment_iii_rp_max_response_time_comparison_{family}.png'
+        plt.savefig(graph_file, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: experiment_iii_rp_max_response_time_comparison_{family}.png")
+
+    # FINAL Graphs: Per-transaction multigraph (RP/OCP/ALR) + delta panel, split by family
+    print(f"\nGenerating final per-transaction response-time multigraphs with delta (Experiment III)...")
+    for family in ['independent', 'offset']:
+        rtic_sheet = f'rtic_{family}'
+        ada_sheet = f'ada_{family}'
+        if rtic_sheet not in wb.sheetnames or ada_sheet not in wb.sheetnames:
+            continue
+        if rtic_sheet not in models or ada_sheet not in models:
+            continue
+
+        tx_defs = [
+            ('RP', ['rp_transaction', 'rp_transaction_standalone']),
+            ('OCP', ['ocp_transaction']),
+            ('ALR', ['alr_transaction']),
+        ]
+
+        fig, axes = plt.subplots(3, 2, figsize=(14, 10), sharex='col', gridspec_kw={'wspace': 0.2, 'hspace': 0.35})
+        for i, (tx_name, keys) in enumerate(tx_defs):
+            ax_main = axes[i][0]
+            ax_delta = axes[i][1]
+
+            ps_r, ys_r = _transaction_rmax_series(wb[rtic_sheet], x_col='period_s', transaction_keys=keys)
+            ps_a, ys_a = _transaction_rmax_series(wb[ada_sheet], x_col='period_s', transaction_keys=keys)
+            ks, rtic_y, ada_y = _align_by_x(ps_r, ys_r, ps_a, ys_a)
+
+            freq_r = [1.0 / p for p in ps_r if p != 0]
+            freq_a = [1.0 / p for p in ps_a if p != 0]
+
+            if freq_r and ys_r:
+                ax_main.plot(freq_r, ys_r[:len(freq_r)], marker='o', linewidth=2.0, markersize=5, label=rtic_sheet)
+            if freq_a and ys_a:
+                ax_main.plot(freq_a, ys_a[:len(freq_a)], marker='s', linestyle='--', linewidth=2.0, markersize=5, label=ada_sheet)
+
+            if ks:
+                freq_k = [1.0 / p for p in ks if p != 0]
+                delta = [r - a for r, a in zip(rtic_y, ada_y)]
+                ax_delta.plot(freq_k, delta[:len(freq_k)], marker='d', color='purple', linewidth=1.8, markersize=4,
+                              label='Δ RTIC − Ada')
+
+            ax_main.set_xscale('log')
+            ax_delta.set_xscale('log')
+            ax_main.set_ylabel(f'{tx_name} response (s)', fontsize=10, fontweight='bold')
+            ax_delta.set_ylabel(f'Δ {tx_name} (s)', fontsize=10, fontweight='bold')
+            ax_main.set_title(f'{tx_name}: response', fontsize=11, fontweight='bold')
+            ax_delta.set_title(f'{tx_name}: delta', fontsize=11, fontweight='bold')
+            ax_main.grid(True, alpha=0.35)
+            ax_delta.grid(True, alpha=0.35)
+            ax_delta.axhline(y=0, color='black', linewidth=1)
+            ax_main.legend(fontsize=8, loc='best')
+            ax_delta.legend(fontsize=8, loc='best')
+
+        axes[-1][0].set_xlabel('System Frequency (Hz)', fontsize=11, fontweight='bold')
+        axes[-1][1].set_xlabel('System Frequency (Hz)', fontsize=11, fontweight='bold')
+        fig.suptitle(f'Experiment III (Final): RP/OCP/ALR response-time multigraph + delta ({family})', fontsize=14, fontweight='bold')
+        fig.subplots_adjust(top=0.92, bottom=0.08, left=0.08, right=0.98)
+
+        graph_name = f'experiment_iii_transaction_response_multigraph_{family}.png'
+        plt.savefig(graphs_dir / graph_name, dpi=300, bbox_inches='tight')
+        plt.close()
+        print(f"✓ Saved: {graph_name}")
 
     # =========================================================================
     # Graph 2: Framework Comparison - Overhead Efficiency
@@ -1027,58 +2049,57 @@ def generate_graphs_experiment_iii(excel_file: Path, out_dir: Path, models: list
     print(f"✓ Saved: experiment_iii_utilization_vs_period.png")
 
     # =========================================================================
-    # Graph 5: Overhead Efficiency Ranking (Summary)
+    # Graph 5: Min Sustainable Period by R_max vs Deadlines (Independent/Offset)
     # =========================================================================
-    print(f"\nGenerating: experiment_iii_efficiency_ranking.png")
+    print(f"\nGenerating: experiment_iii_min_sustainable_period_rmax.png")
 
-    fig, ax = plt.subplots(figsize=(12, 8))
+    family_model_pairs = [
+        ('independent', ['rtic_independent', 'ada_independent']),
+        ('offset', ['rtic_offset', 'ada_offset']),
+    ]
 
-    efficiency_scores = {}
-    for model, data in all_model_data.items():
-        periods = data['periods']
-        slacks = data['slacks']
+    fig, axes = plt.subplots(1, 2, figsize=(13.5, 6), sharey=True)
+    any_family_data = False
 
-        safe_periods = [p for p, s in zip(periods, slacks) if s >= 0]
-        if safe_periods:
-            efficiency_scores[model] = min(safe_periods)
+    for ax, (family, model_pair) in zip(axes, family_model_pairs):
+        values: list[float] = []
+        labels: list[str] = []
+        raw_periods: list[float | None] = []
+
+        for model_name in model_pair:
+            if model_name not in wb.sheetnames or model_name not in models:
+                continue
+            min_period = _min_sustainable_period_by_rmax(wb[model_name], x_col='period_s')
+            labels.append('RTIC' if model_name.startswith('rtic_') else 'Ada')
+            raw_periods.append(min_period)
+            values.append(min_period if min_period is not None else 0.0)
+
+        if labels:
+            any_family_data = True
+            colors = ['#2ca02c' if lbl == 'RTIC' else '#1f77b4' for lbl in labels]
+            bars = ax.bar(labels, values, color=colors, alpha=0.85, edgecolor='black', linewidth=1.2)
+            for bar, p in zip(bars, raw_periods):
+                label = f'{p:.4f}s' if p is not None else 'N/A'
+                height = bar.get_height()
+                y = height + (max(values) * 0.02 if max(values) > 0 else 0.01)
+                ax.text(bar.get_x() + bar.get_width() / 2, y, label, ha='center', va='bottom', fontsize=10, fontweight='bold')
         else:
-            efficiency_scores[model] = None
+            ax.text(0.5, 0.5, 'No data', transform=ax.transAxes, ha='center', va='center', fontsize=10)
 
-    sorted_models = sorted(
-        [(m, p) for m, p in efficiency_scores.items() if p is not None],
-        key=lambda x: x[1],
-    )
+        ax.set_title(f'{family.capitalize()} models', fontsize=12, fontweight='bold')
+        ax.grid(True, axis='y', alpha=0.3)
+        ax.set_xlabel('Framework', fontsize=11, fontweight='bold')
 
-    if sorted_models:
-        models_list = [m for m, _ in sorted_models]
-        periods_list = [p for _, p in sorted_models]
-        colors = ['green' if i < 2 else 'blue' if i < 4 else 'orange' for i in range(len(models_list))]
+    axes[0].set_ylabel('Min sustainable period (s)', fontsize=12, fontweight='bold')
+    fig.suptitle('Experiment III: Min Sustainable Period from R_max vs Deadlines\n(Lower period = better overhead efficiency)',
+                 fontsize=13, fontweight='bold')
+    fig.subplots_adjust(top=0.84, bottom=0.12, left=0.08, right=0.98, wspace=0.20)
 
-        bars = ax.barh(models_list, periods_list, color=colors, alpha=0.7, edgecolor='black', linewidth=1.5)
-
-        for bar, period in zip(bars, periods_list):
-            ax.text(
-                period + 0.005,
-                bar.get_y() + bar.get_height() / 2,
-                f'{period:.4f}s',
-                va='center',
-                fontsize=11,
-                fontweight='bold',
-            )
-
-        ax.set_xlabel('Minimum Safe Period (seconds)', fontsize=12, fontweight='bold')
-        ax.set_title(
-            'Experiment III: Overhead Efficiency Ranking\n(Lower Period = Better Overhead Efficiency)',
-            fontsize=13,
-            fontweight='bold',
-        )
-        ax.grid(True, alpha=0.3, axis='x')
-        plt.tight_layout()
-
-        graph_file = graphs_dir / 'experiment_iii_efficiency_ranking.png'
+    if any_family_data:
+        graph_file = graphs_dir / 'experiment_iii_min_sustainable_period_rmax.png'
         plt.savefig(graph_file, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"✓ Saved: experiment_iii_efficiency_ranking.png")
+        print(f"✓ Saved: experiment_iii_min_sustainable_period_rmax.png")
+    plt.close()
 
     wb.close()
     print(f"\n✓ All Experiment III graphs saved to: {graphs_dir}")

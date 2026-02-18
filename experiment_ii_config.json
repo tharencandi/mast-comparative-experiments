@@ -58,6 +58,62 @@
       "rp_k": 27,
       "ocp_k": 50,
       "alr_k": 63
+    },
+    {
+      "model": "rtic_offset",
+      "id": "r1",
+      "rp_k": 1,
+      "ocp_k": 1,
+      "alr_k": 1
+    },
+    {
+      "model": "rtic_offset",
+      "id": "r2",
+      "rp_k": 17,
+      "ocp_k": 17,
+      "alr_k": 17
+    },
+    {
+      "model": "rtic_offset",
+      "id": "r3",
+      "rp_k": 17,
+      "ocp_k": 33,
+      "alr_k": 33
+    },
+    {
+      "model": "rtic_offset",
+      "id": "r4",
+      "rp_k": 17,
+      "ocp_k": 33,
+      "alr_k": 41
+    },
+    {
+      "model": "ada_offset",
+      "id": "r1",
+      "rp_k": 1,
+      "ocp_k": 1,
+      "alr_k": 1
+    },
+    {
+      "model": "ada_offset",
+      "id": "r2",
+      "rp_k": 27,
+      "ocp_k": 27,
+      "alr_k": 27
+    },
+    {
+      "model": "ada_offset",
+      "id": "r3",
+      "rp_k": 27,
+      "ocp_k": 50,
+      "alr_k": 50
+    },
+    {
+      "model": "ada_offset",
+      "id": "r4",
+      "rp_k": 27,
+      "ocp_k": 50,
+      "alr_k": 63
     }
   ]
 }

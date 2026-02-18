@@ -7,6 +7,7 @@ from pathlib import Path
 from .logging_utils import setup_logging
 from .mast_analysis import run_mast_analysis_slack
 from .subprocess_utils import run_capture, log_completed_process_failure
+from .graphs import generate_graphs_experiment_ii
 from .metadata import collect_git_commit, collect_mast_version, write_run_metadata
 
 from generate_mast_models import (
@@ -150,7 +151,16 @@ def run_experiment_ii(config_path: str | Path) -> int:
         print(result.stdout)
 
     print(f"\n{'=' * 80}")
+    print("GENERATING EXPERIMENT II GRAPHS")
+    print(f"{'=' * 80}")
+
+    excel_file = out_dir / 'reports' / output_name
+    generate_graphs_experiment_ii(excel_file, out_dir)
+
+    print(f"\n{'=' * 80}")
     print("EXPERIMENT II COMPLETE!")
     print(f"{'=' * 80}")
+    print(f"Results: {out_dir / 'reports' / output_name}")
+    print(f"Graphs: {out_dir / 'reports' / 'graphs'}/")
 
     return 0
